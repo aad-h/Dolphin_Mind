@@ -168,9 +168,9 @@ class DocIndex:
         return self._hybrid
 
     def toolbox(self) -> Toolbox:
-        """The agent's toolbox, reset for a new question (``search_doc`` only with an embedder)."""
+        """The agent's toolbox, reset for a new question (``search_doc`` uses BM25 without an embedder)."""
         if self._toolbox is None:
-            self._toolbox = Toolbox(self.doc, self.semantic if self.embedder is not None else None)
+            self._toolbox = Toolbox(self.doc, self.semantic if self.embedder is not None else self.bm25)
         self._toolbox.reset()
         return self._toolbox
 

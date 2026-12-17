@@ -13,7 +13,7 @@ import json
 import sys
 from typing import Any, List, Optional, TextIO
 
-from ..retrieval import SemanticRetriever
+from ..retrieval import SemanticRetriever, default_retriever
 from .llm import HFChatLLM, LLMError, OpenAICompatLLM, ScriptedLLM
 from .react import AgentResult, ReActAgent, Step
 from .tools import Document, Toolbox
@@ -37,7 +37,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--chunk-size", type=int, default=256, help="words per chunk (default: 256)")
     p.add_argument("--overlap", type=int, default=64, help="overlapping words between chunks (default: 64)")
     p.add_argument("--semantic", action="store_true",
-                   help="enable the search_doc tool (loads a sentence-transformers model)")
+                   help="search_doc matches meaning as well as keywords (hybrid; loads a sentence-transformers "
+                        "model). Default: BM25 keyword search, no download")
     p.add_argument("--trace", action="store_true", help="print every thought, tool call and observation")
     p.add_argument("--spans", action="store_true",
                    help="print the timed span tree (agent run, LLM and tool calls) to stderr")
@@ -152,7 +153,7 @@ def main(argv: Optional[List[str]] = None, stdin: TextIO = sys.stdin, stdout: Te
         return 2
 
     doc = Document(text, chunk_size=args.chunk_size, overlap=args.overlap)
-    retriever = SemanticRetriever() if args.semantic else None
+    retriever = default_retriever(SemanticRetriever() if args.semantic else None)
     tracer = Tracer(max_traces=1) if args.spans else None
     try:
         result = ReActAgent(llm, Toolbox(doc, retriever), max_steps=args.max_steps,

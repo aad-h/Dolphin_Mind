@@ -9,16 +9,16 @@ from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
 from ..agent.tools import Document
-from ..retrieval import SemanticRetriever
+from ..retrieval import Retriever, SemanticRetriever, default_retriever
 
 
 @dataclass
 class StoredDoc:
-    """A chunked document plus its (optional) prebuilt semantic index."""
+    """A chunked document plus the prebuilt index behind ``search_doc``."""
 
     doc_id: str
     doc: Document
-    retriever: Optional[SemanticRetriever] = None
+    retriever: Retriever
 
     def info(self) -> dict:
         return {
@@ -27,7 +27,8 @@ class StoredDoc:
             "chars": len(self.doc.text),
             "chunk_size": self.doc.chunk_size,
             "overlap": self.doc.overlap,
-            "semantic": self.retriever is not None,
+            "search": self.retriever.name,  # "bm25" or "hybrid"
+            "semantic": self.retriever.name == "hybrid",
         }
 
 
@@ -43,8 +44,8 @@ class DocStore:
 
     Uploading identical text twice returns the cached entry, so chunking and indexing
     happen once. When more than ``max_docs`` are held the least recently used is dropped.
-    ``embedder_factory`` (if given) returns an embedder used to build a ``search_doc``
-    index for every new document; without it agents fall back to ``grep``.
+    Every document gets a BM25 index for ``search_doc``. ``embedder_factory`` (if given)
+    returns an embedder, created on first use, that adds a semantic index (hybrid search).
     """
 
     def __init__(self, max_docs: int = 32, embedder_factory: Optional[Callable[[], Any]] = None):
@@ -67,11 +68,13 @@ class DocStore:
                 self._docs.move_to_end(key)
                 return self._docs[key]
         # chunk / embed outside the lock: it can be slow for long books
-        stored = StoredDoc(key, Document(text, chunk_size=chunk_size, overlap=overlap))
+        doc = Document(text, chunk_size=chunk_size, overlap=overlap)
+        semantic = None
         if self._embedder_factory is not None:
             if self._embedder is None:
                 self._embedder = self._embedder_factory()
-            stored.retriever = SemanticRetriever(self._embedder).build(stored.doc.chunks)
+            semantic = SemanticRetriever(self._embedder)
+        stored = StoredDoc(key, doc, default_retriever(semantic).build(doc.chunks))
         with self._lock:
             stored = self._docs.setdefault(key, stored)
             self._docs.move_to_end(key)

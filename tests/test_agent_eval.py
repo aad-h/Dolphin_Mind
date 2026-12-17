@@ -176,7 +176,8 @@ def test_run_eval_validation(bench):
         run_eval(bench.items, {}, llm, ["truncation"])
     with pytest.raises(ValueError):
         EvalConfig(chunk_size=64, overlap=64)
-    # react without an embedder falls back to grep-only tools
+    # react without an embedder searches with BM25
+    assert DocIndex(bench.text, CFG).toolbox().retriever.name == "bm25"
     run = run_eval(bench.items[:2], {"hay": bench.text}, llm, ["react"], CFG)
     assert len(run.rows) == 2
 

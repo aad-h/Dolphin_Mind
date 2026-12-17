@@ -142,7 +142,7 @@ $("upload").addEventListener("click", async () => {
     state.docId = info.doc_id;
     $("ask").disabled = false;
     setStatus("doc-status", `doc ${info.doc_id}: ${info.n_chunks} chunks, ${info.chars.toLocaleString()} chars` +
-              (info.semantic ? ", semantic search on" : ", grep only"), "ok");
+              (info.semantic ? ", semantic + keyword search" : ", keyword search"), "ok");
   } catch (e) {
     setStatus("doc-status", "Upload failed: " + e.message, "err");
   } finally {

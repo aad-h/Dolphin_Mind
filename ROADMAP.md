@@ -80,7 +80,7 @@ ticked in the commit that finishes the item. Each commit is a self-contained ste
 wiring, docs/tests for a real gap); no filler commits.
 
 - [x] 11. CI + hybrid retrieval: GitHub Actions test workflow; `BM25Retriever` and `HybridRetriever` (reciprocal rank fusion); `bm25` / `hybrid` systems in `run_agent_eval.py`
-- [ ] 12. Keyword search without downloads: BM25-backed `search_doc` as the default in the CLI and HTTP service when `--semantic` is off, hybrid when it is on; tool description matches the retriever in use
+- [x] 12. Keyword search without downloads: BM25-backed `search_doc` as the default in the CLI and HTTP service when `--semantic` is off, hybrid when it is on; tool description matches the retriever in use
 - [ ] 13. Reranking: `Reranker` protocol, cross-encoder implementation (lazy import) and an LLM-scored one, retrieve-many-then-rerank wrapper, `--rerank` in the eval runner
 - [ ] 14. Ablation runner (`run_ablation.py`): grid over chunk size, top-k, step budget, retriever and reranker; one CSV plus a markdown table with CIs; resumable after an interruption
 - [ ] 15. Paired significance tests between systems (paired bootstrap / McNemar on the same questions) in the eval summary

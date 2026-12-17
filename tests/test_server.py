@@ -1,6 +1,7 @@
 """HTTP service tests: FastAPI TestClient + ScriptedLLM / fake embedder (no GPU, network or key)."""
 
 import json
+import sys
 import threading
 from typing import List
 
@@ -62,7 +63,7 @@ def test_health_upload_and_chunk_lookup():
     assert r.status_code == 200
     info = r.json()
     assert info["doc_id"] == doc_key(BOOK, 256, 64) and info["n_chunks"] == len(Document(BOOK).chunks)
-    assert info["semantic"] is False
+    assert info["search"] == "bm25" and info["semantic"] is False
     # identical upload is served from the cache
     assert client.post("/docs", json={"text": BOOK}).json()["doc_id"] == info["doc_id"]
     assert client.get("/health").json()["docs"] == 1
@@ -208,7 +209,8 @@ def test_doc_store_lru_and_semantic_index():
     store.get(a.doc_id)  # touch a -> b is least recently used
     store.add("gamma text. more.")
     assert len(store) == 2 and store.get(b.doc_id) is None and store.get(a.doc_id) is not None
-    assert a.retriever is not None and len(made) == 1  # embedder built once, reused
+    assert a.info()["search"] == "hybrid" and a.info()["semantic"] is True
+    assert a.retriever.chunks is a.doc.chunks and len(made) == 1  # embedder built once, reused
     with pytest.raises(ValueError):
         DocStore(max_docs=0)
 
@@ -219,6 +221,21 @@ def test_doc_store_lru_and_semantic_index():
     data = client.post("/ask", json={"question": "What is the authentication code?", "text": BOOK}).json()
     assert data["steps"][0]["tool"] == "search_doc" and "ALPHA7392BETA" in data["steps"][0]["observation"]
     assert data["citations"][0]["chunk_id"] == _needle_cid()
+
+
+def test_keyword_search_doc_works_without_an_embedder(monkeypatch):
+    """The default service needs neither FAISS nor sentence-transformers, and tells the model so."""
+    monkeypatch.setitem(sys.modules, "faiss", None)  # importing it raises ImportError
+    monkeypatch.setitem(sys.modules, "sentence_transformers", None)
+    client, factory = _client([
+        json.dumps({"tool": "search_doc", "args": {"query": "What is the authentication code?", "k": 1}}),
+        json.dumps({"answer": "ALPHA7392BETA", "citations": [_needle_cid()]}),
+    ])
+    data = client.post("/ask", json={"question": "What is the authentication code?", "text": BOOK}).json()
+    assert "ALPHA7392BETA" in data["steps"][0]["observation"]
+    assert [c["chunk_id"] for c in data["citations"]] == [_needle_cid()]
+    system = factory.made[0].calls[0][0]["content"]
+    assert "keyword search" in system and "semantic" not in system
 
 
 def test_react_on_step_callback():

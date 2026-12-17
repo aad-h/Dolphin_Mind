@@ -1,7 +1,8 @@
 # DolphinAgent HTTP service: web UI, /ask, SSE /ask/stream, /traces.
 #   docker build -t dolphinagent .
 #   docker run -p 8000:8000 -e DOLPHIN_API_KEY dolphinagent
-# Build with --build-arg SEMANTIC=1 (and run with --semantic) to enable search_doc;
+# Build with --build-arg SEMANTIC=1 (and run with --semantic) to make search_doc hybrid
+# (meaning + keywords) instead of BM25 keyword search;
 # that adds CPU torch + sentence-transformers and downloads the embedder on first use.
 FROM python:3.11-slim
 

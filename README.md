@@ -94,10 +94,12 @@ export DOLPHIN_BASE_URL=https://api.openai.com/v1  # default
 ```
 
 ```python
+from dolphinmind import BM25Retriever
 from dolphinmind.agent import Document, OpenAICompatLLM, ReActAgent, Toolbox
 
 llm = OpenAICompatLLM(model="gpt-4o-mini")
-result = ReActAgent(llm, Toolbox(Document(open("book.txt").read()))).run("Who killed the count?")
+toolbox = Toolbox(Document(open("book.txt").read()), BM25Retriever())
+result = ReActAgent(llm, toolbox).run("Who killed the count?")
 print(result.answer, result.citations, llm.usage.total_tokens)
 ```
 
@@ -112,9 +114,11 @@ follow a bridge entity), checks every finding against the chunks it cites, and
 combines the verified findings into a final answer:
 
 ```python
+from dolphinmind import BM25Retriever
 from dolphinmind.agent import Document, MultiAgent, OpenAICompatLLM, Toolbox
 
-agent = MultiAgent(OpenAICompatLLM(model="gpt-4o-mini"), Toolbox(Document(open("book.txt").read())))
+toolbox = Toolbox(Document(open("book.txt").read()), BM25Retriever())
+agent = MultiAgent(OpenAICompatLLM(model="gpt-4o-mini"), toolbox)
 res = agent.run("In which town was the chief archivist of Thisgate born?")
 print(res.plan)                       # ['Who is the chief archivist of Thisgate?', 'Where was that person born?']
 for f in res.findings:                # answer, citations, verified / flagged, attempts
@@ -162,7 +166,7 @@ and observation, plus token usage for API backends.
 | `--backend openai\|hf\|scripted` | API endpoint (default, key from `DOLPHIN_API_KEY`), local 4-bit Qwen (GPU), or canned replies |
 | `--model`, `--base-url` | model name / OpenAI-compatible endpoint |
 | `--script replies.json` | scripted backend: JSON list of model replies, for offline demos |
-| `--semantic` | enable the `search_doc` tool (loads `all-MiniLM-L6-v2`); otherwise `grep` + `read_section` |
+| `--semantic` | `search_doc` matches meaning and keywords (hybrid; loads `all-MiniLM-L6-v2`); default is BM25 keyword search with no download |
 | `--max-steps`, `--chunk-size`, `--overlap` | tool budget and chunking |
 | `--json` | machine-readable result (answer, citations with text, steps, usage) |
 
@@ -174,7 +178,7 @@ and observation, plus token usage for API backends.
 same `DOLPHIN_*` environment variables as the CLI; keys are never accepted over HTTP.
 
 ```bash
-python -m dolphinmind.server --port 8000            # add --semantic to index uploads for search_doc
+python -m dolphinmind.server --port 8000            # BM25 search_doc; add --semantic for hybrid
 curl -s localhost:8000/docs -H 'content-type: application/json' \
      -d "$(jq -Rs '{text: .}' book.txt)"              # -> {"doc_id": "2cde0372ff5c1625", "n_chunks": 412, ...}
 curl -s localhost:8000/ask -H 'content-type: application/json' \
@@ -191,7 +195,7 @@ highlighted. It is one static HTML file with no build step or external assets.
 |----------|-----------|
 | `GET /` | single-page web UI (upload, ask, live steps, clickable citations) |
 | `POST /docs` | `{text, chunk_size?, overlap?}` → `doc_id`; content-addressed, so re-uploading the same text is free. Kept in an in-memory LRU cache (`--max-docs`, default 32) |
-| `GET /docs/{id}`, `GET /docs/{id}/chunks/{i}` | chunk count / one chunk's text (for highlighting citations) |
+| `GET /docs/{id}`, `GET /docs/{id}/chunks/{i}` | chunk count and search method (`"search": "bm25"` or `"hybrid"`) / one chunk's text (for highlighting citations) |
 | `POST /ask` | `{question, doc_id \| text, max_steps?}` → answer, citations with text, steps, token usage (same shape as the CLI's `--json`) |
 | `GET /ask/stream` | Server-Sent Events: `start`, one `step` per tool call as it happens, then `answer` (or `error`) |
 | `GET /traces`, `GET /traces/{id}` | recent span trees / one trace (with `--trace`) |
@@ -239,7 +243,7 @@ docker run -p 8000:8000 -e DOLPHIN_API_KEY -e DOLPHIN_MODEL=gpt-4o-mini dolphina
 # options after the image name replace the default --trace, e.g. answer caching off + OTLP export:
 docker run -p 8000:8000 -e DOLPHIN_API_KEY -e OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318 \
            dolphinagent --otel --cache-size 0
-# semantic search_doc: CPU torch + sentence-transformers (embedder downloads on first use)
+# hybrid (semantic + keyword) search_doc: CPU torch + sentence-transformers (embedder downloads on first use)
 docker build --build-arg SEMANTIC=1 -t dolphinagent:semantic . && docker run -p 8000:8000 -e DOLPHIN_API_KEY dolphinagent:semantic --trace --semantic
 ```
 
@@ -249,7 +253,7 @@ docker build --build-arg SEMANTIC=1 -t dolphinagent:semantic . && docker run -p 
 
 ```mermaid
 graph TD
-    U[Web UI / curl / CLI] -->|POST /docs| S[(Doc store<br>content-addressed LRU:<br>chunks + optional FAISS index)]
+    U[Web UI / curl / CLI] -->|POST /docs| S[(Doc store<br>content-addressed LRU:<br>chunks + BM25 index, optional FAISS)]
     U -->|POST /ask, GET /ask/stream SSE| API[FastAPI service]
     API --> C{Response cache<br>doc_id + question + max_steps}
     C -->|hit: no tokens| U

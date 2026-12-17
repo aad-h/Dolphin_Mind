@@ -9,7 +9,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from dolphinmind.agent import OpenAICompatLLM, cli
+from dolphinmind.agent import OpenAICompatLLM, ScriptedLLM, Toolbox, cli
 from dolphinmind.evaluation import NEEDLES, insert_needle, make_haystack
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -141,7 +141,23 @@ def test_hf_backend_uses_load_qwen(tmp_path, book, monkeypatch):
     assert loaded["name"] == models.QWEN
 
 
-def test_semantic_flag_enables_search_doc(tmp_path, book, monkeypatch):
+def test_search_doc_defaults_to_bm25_without_loading_a_model(tmp_path, book, monkeypatch):
+    def no_model(*_, **__):
+        raise AssertionError("the default must not load an embedding model")
+
+    monkeypatch.setattr(cli, "SemanticRetriever", no_model)
+    llm = ScriptedLLM([
+        json.dumps({"tool": "search_doc", "args": {"query": "What is the authentication code?", "k": 1}}),
+        json.dumps({"answer": "ALPHA7392BETA", "citations": [_needle_cid(book)]}),
+    ])
+    monkeypatch.setattr(cli, "build_llm", lambda args: llm)
+    code, out, _ = run(["q", "--doc", str(book), "--json"])
+    data = json.loads(out)
+    assert code == 0 and [c["chunk_id"] for c in data["citations"]] == [_needle_cid(book)]
+    assert "keyword search" in llm.calls[0][0]["content"]
+
+
+def test_semantic_flag_makes_search_doc_hybrid(tmp_path, book, monkeypatch):
     pytest.importorskip("faiss")
     from dolphinmind.retrieval import SemanticRetriever
     from test_core import _BagOfWords
@@ -152,10 +168,13 @@ def test_semantic_flag_enables_search_doc(tmp_path, book, monkeypatch):
         {"tool": "search_doc", "args": {"query": "authentication code", "k": 2}},
         {"answer": "ALPHA7392BETA", "citations": [_needle_cid(book)]},
     ])
+    toolboxes = []
+    monkeypatch.setattr(cli, "Toolbox", lambda *a: toolboxes.append(Toolbox(*a)) or toolboxes[-1])
     code, out, _ = run(["q", "--doc", str(book), "--backend", "scripted", "--script", str(script),
                         "--semantic", "--json"])
     data = json.loads(out)
     assert code == 0 and "ALPHA7392BETA" in data["steps"][0]["observation"]
+    assert toolboxes[0].retriever.name == "hybrid"
     assert data["citations"][0]["chunk_id"] == _needle_cid(book)
 
 

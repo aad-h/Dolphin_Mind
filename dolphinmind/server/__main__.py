@@ -41,7 +41,8 @@ def main(argv: Optional[List[str]] = None) -> None:
     p.add_argument("--port", type=int, default=8000, help="port (default: 8000)")
     p.add_argument("--max-docs", type=int, default=32, help="documents kept in the in-memory cache")
     p.add_argument("--semantic", action="store_true",
-                   help="index uploads for search_doc (loads sentence-transformers all-MiniLM-L6-v2)")
+                   help="search_doc matches meaning as well as keywords (hybrid; loads sentence-transformers "
+                        "all-MiniLM-L6-v2). Default: BM25 keyword search, no download")
     p.add_argument("--cache-size", type=int, default=256,
                    help="answers kept in the response cache (0 disables it; default: 256)")
     p.add_argument("--cache-ttl", type=float, default=None, help="seconds before a cached answer expires")
