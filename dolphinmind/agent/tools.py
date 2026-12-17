@@ -37,7 +37,11 @@ class Tool:
 
 
 class Toolbox:
-    """Builds the standard tool set over a document and tracks chunks the agent has seen."""
+    """Builds the standard tool set over a document and tracks chunks the agent has seen.
+
+    ``search_doc`` is offered only with a ``retriever``, described the way that retriever
+    matches (keywords, meaning or both), so the model is never told about a tool that cannot work.
+    """
 
     def __init__(self, doc: Document, retriever: Optional[Retriever] = None, max_chars: int = 3000):
         self.doc = doc
@@ -62,7 +66,7 @@ class Toolbox:
     # -- tools ---------------------------------------------------------------
     def search_doc(self, query: str, k: int = 3) -> str:
         if self.retriever is None:
-            return "error: semantic search unavailable; use grep"
+            return "error: search_doc unavailable; use grep"
         ids = sorted(i for i, _ in self.retriever.search(str(query), top_k=max(int(k), 0)))
         return self._show(ids) or "no results"
 
@@ -88,9 +92,11 @@ class Toolbox:
             return f"error: {e}"
 
     def _build(self) -> List[Tool]:
-        return [
-            Tool("search_doc", "semantic search; returns the k most relevant chunks",
+        search = [] if self.retriever is None else [
+            Tool("search_doc", f"{self.retriever.description}; returns the k most relevant chunks",
                  {"query": "str", "k": "int=3"}, self.search_doc),
+        ]
+        return search + [
             Tool("grep", "case-insensitive regex/keyword search; returns first k matching chunks",
                  {"pattern": "str", "k": "int=3"}, self.grep),
             Tool("read_section", f"read one chunk by id (0..{len(self.doc.chunks) - 1}), e.g. a neighbour of a hit",

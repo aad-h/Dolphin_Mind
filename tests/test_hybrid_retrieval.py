@@ -6,7 +6,8 @@ import pytest
 
 from dolphinmind.agent.tools import Document, Toolbox
 from dolphinmind.evaluation import NEEDLES, insert_needle, make_haystack
-from dolphinmind.retrieval import BM25Retriever, HashingEmbedder, HybridRetriever, Retriever, SemanticRetriever
+from dolphinmind.retrieval import (BM25Retriever, HashingEmbedder, HybridRetriever, Retriever, SemanticRetriever,
+                                   default_retriever)
 
 CHUNKS = ["the red fox runs", "a blue fox sleeps", "code ZX81 opens the vault", "rain falls on the hills"]
 
@@ -128,3 +129,28 @@ def test_toolbox_search_doc_works_with_bm25():
     assert Toolbox(doc, retriever).retriever._postings is postings  # and reused afterwards
     assert "Tuholm" in tb.search_doc("Who comes from Tuholm?") and tb.seen == {0}
     assert tb.search_doc("unicorn") == "no results"
+
+
+def test_default_retriever_is_bm25_or_hybrid():
+    assert isinstance(default_retriever(), BM25Retriever)
+    semantic = SemanticRetriever(embedding_model=HashingEmbedder())
+    hybrid = default_retriever(semantic)
+    assert isinstance(hybrid, HybridRetriever) and hybrid.retrievers[0] is semantic
+    assert [r.name for r in hybrid.retrievers] == ["semantic", "bm25"]
+
+
+def test_search_doc_description_matches_the_retriever():
+    doc = Document("Ann was born in Tuholm.")
+
+    def spec(retriever):
+        return next((line for line in Toolbox(doc, retriever).specs().splitlines() if "search_doc" in line), None)
+
+    assert spec(None) is None  # not advertised when it cannot work
+    assert "keyword search" in spec(BM25Retriever()) and "semantic" not in spec(BM25Retriever())
+    assert "relevance-ranked search;" in spec(_Fixed([0]))  # custom retrievers get a neutral description
+    # a hybrid only claims meaning + keywords when it fuses both
+    assert "meaning" not in spec(HybridRetriever([BM25Retriever()]))
+    pytest.importorskip("faiss")
+    semantic = SemanticRetriever(embedding_model=HashingEmbedder())
+    assert "semantic search" in spec(semantic) and "keyword" not in spec(semantic)
+    assert "hybrid search combining meaning and exact keywords" in spec(default_retriever(semantic))

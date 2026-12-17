@@ -99,7 +99,7 @@ def test_tools_validate_inputs():
     tb = Toolbox(_doc())
     assert "error" in tb.call("read_section", {"chunk_id": 10_000})
     assert "bad arguments" in tb.call("grep", {"wrong": 1})
-    assert "semantic search unavailable" in tb.call("search_doc", {"query": "x"})
+    assert "unknown tool 'search_doc'" in tb.call("search_doc", {"query": "x"})  # no retriever
     assert tb.call("calculator", {"expression": "(47*2)+3.5"}) == "97.5"
     assert "error" in tb.call("calculator", {"expression": "__import__('os').system('ls')"})
     assert "error" in tb.call("calculator", {"expression": "9**9999"})

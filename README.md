@@ -77,7 +77,10 @@ retriever = HybridRetriever([SemanticRetriever(), BM25Retriever()])
 context = retriever.build_context(open("book.txt").read(), "Who killed the count?")
 ```
 
-Any of them can be passed to the agent's `Toolbox(doc, retriever)` to back `search_doc`.
+Any of them can be passed to the agent's `Toolbox(doc, retriever)` to back `search_doc`; the
+tool description shown to the model follows the retriever (its `description` attribute), and
+without a retriever `search_doc` is not offered at all. `default_retriever()` is BM25,
+`default_retriever(SemanticRetriever())` the hybrid above.
 
 ### Agent with an API model (no GPU)
 

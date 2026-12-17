@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import zlib
 from collections import Counter
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -94,8 +94,12 @@ class Retriever:
     """Shared interface: ``build`` an index over chunks, ``search`` it for scored chunk ids.
 
     Subclasses implement :meth:`build` (which must set ``chunks``) and :meth:`search`.
+    ``name`` identifies the method to users; ``description`` tells an agent how to phrase
+    queries and is shown to the model as part of the ``search_doc`` tool.
     """
 
+    name: str = "custom"
+    description: str = "relevance-ranked search"
     chunks: List[str]
 
     def build(self, chunks: List[str]) -> "Retriever":
@@ -117,6 +121,9 @@ class Retriever:
 
 class SemanticRetriever(Retriever):
     """Embed chunks into a FAISS inner-product index and fetch the top-k for a query."""
+
+    name = "semantic"
+    description = "semantic search by meaning; finds paraphrases, so describe what you are looking for"
 
     def __init__(self, embedding_model=None, model_name: str = "sentence-transformers/all-MiniLM-L6-v2"):
         if embedding_model is None:
@@ -161,6 +168,10 @@ class BM25Retriever(Retriever):
     are penalised. Chunks sharing no keyword with the query are never returned, so
     ``search`` can yield fewer than ``top_k`` hits (or none).
     """
+
+    name = "bm25"
+    description = ("keyword search ranked by relevance (BM25); matches exact words only, so use names, numbers "
+                   "and distinctive words from the document and retry with synonyms or other word forms")
 
     def __init__(self, k1: float = 1.5, b: float = 0.75):
         if k1 < 0 or not 0 <= b <= 1:
@@ -212,12 +223,18 @@ class HybridRetriever(Retriever):
     best ``max(depth, top_k)`` chunks.
     """
 
+    name = "hybrid"
+    description = "relevance-ranked search"  # refined per instance from the fused retrievers
+
     def __init__(self, retrievers: Sequence[Retriever], rrf_k: int = 60, depth: int = 20):
         if not retrievers:
             raise ValueError("need at least one retriever")
         if rrf_k < 0 or depth < 1:
             raise ValueError("rrf_k must be >= 0 and depth >= 1")
         self.retrievers = list(retrievers)
+        if {"semantic", "bm25"} <= {r.name for r in self.retrievers}:
+            self.description = ("hybrid search combining meaning and exact keywords; describe what you are looking "
+                                "for and include any known names or numbers")
         self.rrf_k, self.depth = rrf_k, depth
         self.chunks: List[str] = []
 
@@ -243,3 +260,11 @@ class HybridRetriever(Retriever):
             for rank, (i, _) in enumerate(r.search(query, max(self.depth, k)), start=1):
                 fused[i] = fused.get(i, 0.0) + 1.0 / (self.rrf_k + rank)
         return sorted(fused.items(), key=lambda hit: (-hit[1], hit[0]))[:k]
+
+
+def default_retriever(semantic: Optional[SemanticRetriever] = None) -> Retriever:
+    """The ``search_doc`` ranking used by the CLI and the HTTP service.
+
+    BM25 alone by default (no model, FAISS or download); fused with ``semantic`` when given.
+    """
+    return BM25Retriever() if semantic is None else HybridRetriever([semantic, BM25Retriever()])
