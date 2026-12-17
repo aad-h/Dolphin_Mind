@@ -1,10 +1,11 @@
-"""Core DolphinMind pipeline: sentence-aware chunking + embedding retrieval."""
+"""Core DolphinMind pipeline: sentence-aware chunking + embedding, keyword (BM25) and hybrid retrieval."""
 
 from __future__ import annotations
 
 import re
 import zlib
-from typing import List, Tuple
+from collections import Counter
+from typing import Dict, List, Sequence, Tuple
 
 import numpy as np
 
@@ -63,6 +64,11 @@ def fixed_chunks(text: str, chunk_size: int = 512) -> List[str]:
     return [" ".join(words[i : i + chunk_size]) for i in range(0, len(words), chunk_size)]
 
 
+def keywords(text: str) -> List[str]:
+    """Lower-cased word tokens without stopwords (no stemming)."""
+    return [w for w in _WORD.findall(text.lower()) if w not in _STOPWORDS]
+
+
 class HashingEmbedder:
     """Download-free bag-of-words embedder: hashed unigram counts with sublinear tf, stopwords dropped.
 
@@ -79,13 +85,37 @@ class HashingEmbedder:
     def encode(self, texts: List[str], **_) -> np.ndarray:
         out = np.zeros((len(texts), self.dim), dtype="float32")
         for row, text in enumerate(texts):
-            for w in _WORD.findall(text.lower()):
-                if w not in _STOPWORDS:
-                    out[row, zlib.crc32(w.encode("utf-8")) % self.dim] += 1.0
+            for w in keywords(text):
+                out[row, zlib.crc32(w.encode("utf-8")) % self.dim] += 1.0
         return np.log1p(out)
 
 
-class SemanticRetriever:
+class Retriever:
+    """Shared interface: ``build`` an index over chunks, ``search`` it for scored chunk ids.
+
+    Subclasses implement :meth:`build` (which must set ``chunks``) and :meth:`search`.
+    """
+
+    chunks: List[str]
+
+    def build(self, chunks: List[str]) -> "Retriever":
+        raise NotImplementedError
+
+    def search(self, query: str, top_k: int = 5) -> List[Tuple[int, float]]:
+        """Return ``(chunk_id, score)`` for at most ``top_k`` chunks, best first."""
+        raise NotImplementedError
+
+    def retrieve(self, query: str, top_k: int = 5) -> List[str]:
+        """Return the top-k chunks, re-sorted into document order."""
+        return [self.chunks[i] for i in sorted(i for i, _ in self.search(query, top_k))]
+
+    def build_context(self, text: str, query: str, chunk_size: int = 512, overlap: int = 128, top_k: int = 5) -> str:
+        """Full pipeline: chunk -> index -> retrieve -> chronological reconstruction."""
+        self.build(chunk_sentences(text, chunk_size, overlap))
+        return "\n\n".join(self.retrieve(query, top_k))
+
+
+class SemanticRetriever(Retriever):
     """Embed chunks into a FAISS inner-product index and fetch the top-k for a query."""
 
     def __init__(self, embedding_model=None, model_name: str = "sentence-transformers/all-MiniLM-L6-v2"):
@@ -123,11 +153,93 @@ class SemanticRetriever:
         scores, idx = self.index.search(q, k)
         return [(int(i), float(sc)) for i, sc in zip(idx[0], scores[0]) if i >= 0]
 
-    def retrieve(self, query: str, top_k: int = 5) -> List[str]:
-        """Return the top-k chunks, re-sorted into document order."""
-        return [self.chunks[i] for i in sorted(i for i, _ in self.search(query, top_k))]
 
-    def build_context(self, text: str, query: str, chunk_size: int = 512, overlap: int = 128, top_k: int = 5) -> str:
-        """Full pipeline: chunk -> embed -> retrieve -> chronological reconstruction."""
-        self.build(chunk_sentences(text, chunk_size, overlap))
-        return "\n\n".join(self.retrieve(query, top_k))
+class BM25Retriever(Retriever):
+    """Okapi BM25 keyword ranking: exact names, codes and numbers, no model or FAISS needed.
+
+    ``k1`` controls how quickly repeated terms saturate, ``b`` how strongly long chunks
+    are penalised. Chunks sharing no keyword with the query are never returned, so
+    ``search`` can yield fewer than ``top_k`` hits (or none).
+    """
+
+    def __init__(self, k1: float = 1.5, b: float = 0.75):
+        if k1 < 0 or not 0 <= b <= 1:
+            raise ValueError("k1 must be >= 0 and b in [0, 1]")
+        self.k1, self.b = k1, b
+        self.chunks: List[str] = []
+        self._postings: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}  # term -> (chunk ids, BM25 weights)
+
+    def build(self, chunks: List[str]) -> "BM25Retriever":
+        if not chunks:
+            raise ValueError("no chunks to index")
+        counts = [Counter(keywords(c)) for c in chunks]
+        lengths = np.array([sum(c.values()) for c in counts], dtype="float64")
+        norm = self.k1 * (1 - self.b + self.b * lengths / max(lengths.mean(), 1.0))
+
+        raw: Dict[str, Tuple[List[int], List[int]]] = {}
+        for i, count in enumerate(counts):
+            for term, tf in count.items():
+                ids, tfs = raw.setdefault(term, ([], []))
+                ids.append(i)
+                tfs.append(tf)
+
+        self._postings = {}
+        for term, (id_list, tf_list) in raw.items():
+            ids, tf = np.array(id_list), np.array(tf_list, dtype="float64")
+            idf = np.log1p((len(chunks) - len(ids) + 0.5) / (len(ids) + 0.5))  # always positive
+            self._postings[term] = ids, idf * tf * (self.k1 + 1) / (tf + norm[ids])
+        self.chunks = chunks
+        return self
+
+    def search(self, query: str, top_k: int = 5) -> List[Tuple[int, float]]:
+        """Return ``(chunk_id, BM25 score)`` for matching chunks, best first (ties: earlier chunk)."""
+        if not self.chunks:
+            raise RuntimeError("call build() first")
+        scores = np.zeros(len(self.chunks))
+        for term in keywords(query):
+            if term in self._postings:
+                ids, weights = self._postings[term]
+                scores[ids] += weights
+        order = np.argsort(-scores, kind="stable")[: max(int(top_k), 0)]
+        return [(int(i), float(scores[i])) for i in order if scores[i] > 0]
+
+
+class HybridRetriever(Retriever):
+    """Fuse several retrievers with reciprocal rank fusion (RRF).
+
+    A chunk scores ``sum(1 / (rrf_k + rank))`` over the rankings it appears in, so the
+    incomparable score scales (cosine vs BM25) never mix. Each retriever contributes its
+    best ``max(depth, top_k)`` chunks.
+    """
+
+    def __init__(self, retrievers: Sequence[Retriever], rrf_k: int = 60, depth: int = 20):
+        if not retrievers:
+            raise ValueError("need at least one retriever")
+        if rrf_k < 0 or depth < 1:
+            raise ValueError("rrf_k must be >= 0 and depth >= 1")
+        self.retrievers = list(retrievers)
+        self.rrf_k, self.depth = rrf_k, depth
+        self.chunks: List[str] = []
+
+    def build(self, chunks: List[str]) -> "HybridRetriever":
+        """Index ``chunks`` in every retriever that does not already cover them."""
+        if not chunks:
+            raise ValueError("no chunks to index")
+        for r in self.retrievers:
+            if r.chunks != chunks:
+                r.build(chunks)
+        self.chunks = chunks
+        return self
+
+    def search(self, query: str, top_k: int = 5) -> List[Tuple[int, float]]:
+        """Return ``(chunk_id, RRF score)``, best first (ties: earlier chunk)."""
+        if not self.chunks:
+            raise RuntimeError("call build() first")
+        k = int(top_k)
+        if k < 1:
+            return []
+        fused: Dict[int, float] = {}
+        for r in self.retrievers:
+            for rank, (i, _) in enumerate(r.search(query, max(self.depth, k)), start=1):
+                fused[i] = fused.get(i, 0.0) + 1.0 / (self.rrf_k + rank)
+        return sorted(fused.items(), key=lambda hit: (-hit[1], hit[0]))[:k]

@@ -62,6 +62,23 @@ answer, n_tokens = generate(model, tok, f"Context:\n{context}\n\nQuestion: Who k
 print(answer)
 ```
 
+Three interchangeable retrievers share the same `build` / `search` / `retrieve` / `build_context` interface:
+
+| Retriever | Good at | Needs |
+|-----------|---------|-------|
+| `SemanticRetriever` | paraphrases, meaning | FAISS + an embedding model |
+| `BM25Retriever` | exact names, codes, numbers, rare words | nothing beyond numpy |
+| `HybridRetriever([...])` | both: reciprocal rank fusion of any retrievers | whatever its parts need |
+
+```python
+from dolphinmind import BM25Retriever, HybridRetriever, SemanticRetriever
+
+retriever = HybridRetriever([SemanticRetriever(), BM25Retriever()])
+context = retriever.build_context(open("book.txt").read(), "Who killed the count?")
+```
+
+Any of them can be passed to the agent's `Toolbox(doc, retriever)` to back `search_doc`.
+
 ### Agent with an API model (no GPU)
 
 `OpenAICompatLLM` drives the DolphinAgent ReAct loop with any OpenAI-compatible
@@ -334,7 +351,7 @@ Tokens come from the API's reported usage, or are estimated at ~4 chars/token
 
 ```
 dolphinmind/
-  retrieval.py     # sentence-aware chunking + FAISS SemanticRetriever
+  retrieval.py     # sentence-aware chunking + semantic (FAISS), BM25 and hybrid retrievers
   models.py        # Qwen2.5-3B / SmolLM3-3B (YaRN) loading and generation
   evaluation.py    # needles, haystack builder, scoring, Cohen's d
   agent/           # DolphinAgent: LLM backends, tools, ReAct loop with citations,

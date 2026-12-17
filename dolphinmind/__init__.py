@@ -1,12 +1,16 @@
 """DolphinMind: long-context QA for small language models via semantic retrieval."""
 
-from .retrieval import HashingEmbedder, SemanticRetriever, chunk_sentences, fixed_chunks
+from .retrieval import (BM25Retriever, HashingEmbedder, HybridRetriever, Retriever, SemanticRetriever, chunk_sentences,
+                        fixed_chunks)
 from .evaluation import insert_needle, check_answer, cohens_d, set_seed
 
 __all__ = [
     "chunk_sentences",
     "fixed_chunks",
+    "BM25Retriever",
     "HashingEmbedder",
+    "HybridRetriever",
+    "Retriever",
     "SemanticRetriever",
     "insert_needle",
     "check_answer",

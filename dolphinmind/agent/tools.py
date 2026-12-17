@@ -8,7 +8,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
 
-from ..retrieval import SemanticRetriever, chunk_sentences
+from ..retrieval import Retriever, chunk_sentences
 
 
 @dataclass
@@ -39,13 +39,13 @@ class Tool:
 class Toolbox:
     """Builds the standard tool set over a document and tracks chunks the agent has seen."""
 
-    def __init__(self, doc: Document, retriever: Optional[SemanticRetriever] = None, max_chars: int = 3000):
+    def __init__(self, doc: Document, retriever: Optional[Retriever] = None, max_chars: int = 3000):
         self.doc = doc
         self.retriever = retriever
         self.max_chars = max_chars
         self.seen: set[int] = set()
         # reuse an index that already covers these chunks (e.g. shared across eval questions)
-        if retriever is not None and (retriever.index is None or retriever.chunks != doc.chunks):
+        if retriever is not None and retriever.chunks != doc.chunks:
             retriever.build(doc.chunks)
         self.tools: Dict[str, Tool] = {t.name: t for t in self._build()}
 
