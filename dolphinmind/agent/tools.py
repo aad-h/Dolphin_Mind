@@ -63,15 +63,16 @@ class Toolbox:
     def search_doc(self, query: str, k: int = 3) -> str:
         if self.retriever is None:
             return "error: semantic search unavailable; use grep"
-        ids = sorted(i for i, _ in self.retriever.search(query, top_k=int(k)))
+        ids = sorted(i for i, _ in self.retriever.search(str(query), top_k=max(int(k), 0)))
         return self._show(ids) or "no results"
 
     def grep(self, pattern: str, k: int = 3) -> str:
+        pattern = str(pattern)
         try:
             rx = re.compile(pattern, re.IGNORECASE)
         except re.error:
             rx = re.compile(re.escape(pattern), re.IGNORECASE)
-        ids = [i for i, c in enumerate(self.doc.chunks) if rx.search(c)][: int(k)]
+        ids = [i for i, c in enumerate(self.doc.chunks) if rx.search(c)][: max(int(k), 0)]
         return self._show(ids) if ids else f"no matches for {pattern!r}"
 
     def read_section(self, chunk_id: int) -> str:
@@ -104,7 +105,7 @@ class Toolbox:
             return f"error: unknown tool {name!r}; available: {', '.join(self.tools)}"
         try:
             return tool.fn(**args)
-        except TypeError as e:
+        except (TypeError, ValueError, OverflowError) as e:  # wrong names, or values like k="three"
             return f"error: bad arguments for {name}: {e}"
 
     def specs(self) -> str:

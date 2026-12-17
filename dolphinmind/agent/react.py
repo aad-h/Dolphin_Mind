@@ -6,7 +6,7 @@ import json
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Callable, List, Optional
+from typing import Any, Callable, List, Optional
 
 from .llm import LLM
 from .tools import Toolbox
@@ -74,6 +74,13 @@ def parse_action(text: str) -> dict:
     raise ValueError("invalid JSON")
 
 
+def int_ids(values: Any) -> List[int]:
+    """Integer ids from a model-written list; ``null``, a lone id or junk entries are tolerated."""
+    if not isinstance(values, (list, tuple)):
+        values = [values]
+    return [int(v) for v in values if re.fullmatch(r"-?[0-9]{1,9}", str(v).strip())]
+
+
 class ReActAgent:
     """Think -> tool call -> observe loop. With ``tracer`` every run, LLM call and tool call is a span."""
 
@@ -101,6 +108,10 @@ class ReActAgent:
                          tool_error=obs.startswith("error:"))
             return obs
 
+    def _seen_citations(self, action: dict) -> List[int]:
+        """The action's citations minus chunks the agent never saw: no hallucinated sources."""
+        return [c for c in int_ids(action.get("citations")) if c in self.toolbox.seen]
+
     def _run(self, question: str, on_step: Optional[Callable[[Step], None]]) -> AgentResult:
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT.format(tools=self.toolbox.specs(), max_steps=self.max_steps)},
@@ -123,10 +134,8 @@ class ReActAgent:
                 continue
 
             thought = str(action.get("thought", ""))
-            if "answer" in action:
-                cited = [int(c) for c in action.get("citations", []) if str(c).lstrip("-").isdigit()]
-                # drop citations the agent never actually saw: no hallucinated sources
-                valid = [c for c in cited if c in self.toolbox.seen]
+            if action.get("answer") is not None:  # "answer": null next to a tool call is not an answer
+                valid = self._seen_citations(action)
                 steps.append(Step(thought, None, {}, "", time.time() - t0))
                 if on_step is not None:
                     on_step(steps[-1])
@@ -145,8 +154,8 @@ class ReActAgent:
         messages.append({"role": "user", "content": "Tool budget used up. Give your final answer JSON now."})
         try:
             action = parse_action(self.llm.chat(messages))
-            cited = [int(c) for c in action.get("citations", []) if str(c).isdigit()]
-            return AgentResult(str(action.get("answer", "not found")),
-                               [c for c in cited if c in self.toolbox.seen], steps, stopped="max_steps")
+            answer = action.get("answer")
+            return AgentResult("not found" if answer is None else str(answer).strip(),
+                               self._seen_citations(action), steps, stopped="max_steps")
         except (ValueError, RuntimeError):
             return AgentResult("not found", [], steps, stopped="max_steps")

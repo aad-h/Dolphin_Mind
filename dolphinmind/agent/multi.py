@@ -43,7 +43,7 @@ from typing import Dict, List, Optional, Protocol, Sequence, Tuple
 
 from .budget import Budget, BudgetedLLM, BudgetExceeded
 from .llm import LLM, Message
-from .react import AgentResult, ReActAgent, Step, parse_action
+from .react import AgentResult, ReActAgent, Step, int_ids, parse_action
 from .tools import Toolbox
 from .tracing import Tracer, maybe_span, traced
 
@@ -79,12 +79,6 @@ def _is_not_found(answer: str) -> bool:
     from ..eval.metrics import is_abstention  # lazy: dolphinmind.eval imports the agent package
 
     return is_abstention(answer)
-
-
-def _int_ids(values: object) -> List[int]:
-    if not isinstance(values, list):
-        return []
-    return [int(v) for v in values if str(v).lstrip("-").isdigit()]
 
 
 # -- verification --------------------------------------------------------------------
@@ -357,10 +351,11 @@ class MultiAgent:
                 if span is not None:
                     span.set(parsed=False)
                 return (*_fallback(findings), False)
-        answer = str(action.get("answer", NOT_FOUND)).strip() or NOT_FOUND
+        raw = action.get("answer")
+        answer = NOT_FOUND if raw is None else str(raw).strip() or NOT_FOUND
         if _is_not_found(answer):
             return answer, [], True
-        cites = [c for c in dict.fromkeys(_int_ids(action.get("citations"))) if c in allowed]
+        cites = [c for c in dict.fromkeys(int_ids(action.get("citations"))) if c in allowed]
         return answer, cites or list(dict.fromkeys(allowed)), True
 
     # -- entry points --------------------------------------------------------

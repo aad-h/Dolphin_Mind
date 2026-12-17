@@ -59,6 +59,42 @@ def test_agent_stops_at_step_budget():
     assert res.stopped == "max_steps" and res.tool_calls == 3 and res.citations == [0]
 
 
+@pytest.mark.parametrize("bad", [
+    act(tool="read_section", args={"chunk_id": "abc"}),
+    act(tool="grep", args={"pattern": "x", "k": "three"}),
+    '{"tool": "grep", "args": {"pattern": "x", "k": Infinity}}',
+])
+def test_malformed_tool_values_are_reported_to_the_model(bad):
+    llm = ScriptedLLM([bad, act(answer="not found", citations=[])])
+    res = ReActAgent(llm, Toolbox(_doc())).run("q")
+    assert res.answer == "not found" and res.steps[0].observation.startswith("error: bad arguments for")
+
+
+def test_null_answer_next_to_a_tool_call_is_not_an_answer():
+    llm = ScriptedLLM([act(tool="read_section", args={"chunk_id": 0}, answer=None), act(answer="x", citations=["0"])])
+    res = ReActAgent(llm, Toolbox(_doc())).run("q")
+    assert res.tool_calls == 1 and (res.answer, res.citations) == ("x", [0])
+
+
+@pytest.mark.parametrize("citations, expected", [(None, []), (0, [0]), ("0", [0]), (["--1", "\u00b2", {}, 0], [0])])
+def test_malformed_citations_do_not_crash(citations, expected):
+    read = act(tool="read_section", args={"chunk_id": 0})
+    final = act(answer="x", citations=citations)
+    for max_steps, stopped in ((3, "answered"), (1, "max_steps")):  # normal and forced final answer
+        res = ReActAgent(ScriptedLLM([read, final]), Toolbox(_doc()), max_steps=max_steps).run("q")
+        assert (res.answer, res.citations, res.stopped) == ("x", expected, stopped)
+
+
+def test_forced_null_answer_is_not_found():
+    llm = ScriptedLLM([act(tool="read_section", args={"chunk_id": 0}), act(answer=None, citations=None)])
+    assert ReActAgent(llm, Toolbox(_doc()), max_steps=1).run("q").answer == "not found"
+
+
+def test_negative_k_returns_nothing_instead_of_most_of_the_document():
+    tb = Toolbox(_doc())
+    assert tb.grep(".", k=-1).startswith("no matches") and not tb.seen
+
+
 def test_tools_validate_inputs():
     tb = Toolbox(_doc())
     assert "error" in tb.call("read_section", {"chunk_id": 10_000})

@@ -182,3 +182,17 @@ def test_synthesis_cannot_cite_unverified_chunks(doc):
     res = MultiAgent(llm, Toolbox(doc)).run(QUESTION)
     assert res.findings[0].attempts == 2
     assert res.answer == "Tuholm" and res.citations == [c1, c2]
+
+
+def test_null_synthesis_answer_is_not_found(doc):
+    c1, c2 = chunk_with(doc, "chief archivist of Thisgate is"), chunk_with(doc, "was born in Tuholm")
+    llm = ScriptedLLM([
+        act(sub_questions=["Who is the chief archivist of Thisgate?", "Where was that person born?"]),
+        act(tool="grep", args={"pattern": "chief archivist"}),
+        act(answer="Daendis Draemmork", citations=[c1]),
+        act(tool="grep", args={"pattern": "was born in"}),
+        act(answer="Tuholm", citations=[c2]),
+        act(answer=None, citations=None),
+    ])
+    res = MultiAgent(llm, Toolbox(doc), verifier=LexicalVerifier()).run(QUESTION)
+    assert (res.answer, res.citations) == ("not found", [])
