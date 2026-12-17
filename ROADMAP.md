@@ -72,3 +72,25 @@ user-visible. Tick the box in the same commit that finishes it.
 - [x] 8. FastAPI service: `POST /ask` and `GET /ask/stream` (SSE streaming each agent step), document upload, in-memory doc cache
 - [x] 9. Single-page web UI (static HTML/JS served by FastAPI): upload doc, ask, watch tool calls stream live, click citations to highlight chunks
 - [x] 10. Tracing (OpenTelemetry spans per LLM/tool call), response caching, Dockerfile, architecture diagram in README
+
+## Scheduled backlog, round 2 (one item per session, 2–3 commits each)
+
+Same rules as above: offline tests, green `pytest`, README updated if user-visible, box
+ticked in the commit that finishes the item. Each commit is a self-contained step (feature,
+wiring, docs/tests for a real gap); no filler commits.
+
+- [ ] 11. CI + hybrid retrieval: GitHub Actions test workflow; `BM25Retriever` and `HybridRetriever` (reciprocal rank fusion); `bm25` / `hybrid` systems in `run_agent_eval.py`
+- [ ] 12. Keyword search without downloads: BM25-backed `search_doc` as the default in the CLI and HTTP service when `--semantic` is off, hybrid when it is on; tool description matches the retriever in use
+- [ ] 13. Reranking: `Reranker` protocol, cross-encoder implementation (lazy import) and an LLM-scored one, retrieve-many-then-rerank wrapper, `--rerank` in the eval runner
+- [ ] 14. Ablation runner (`run_ablation.py`): grid over chunk size, top-k, step budget, retriever and reranker; one CSV plus a markdown table with CIs; resumable after an interruption
+- [ ] 15. Paired significance tests between systems (paired bootstrap / McNemar on the same questions) in the eval summary
+- [ ] 16. Error analysis: classify each wrong answer (retrieval miss, evidence seen but wrong answer, wrong abstention, hallucinated citation, backend error) from the eval rows; breakdown table per system
+- [ ] 17. Charts from eval and ablation CSVs (accuracy vs tokens, accuracy by question type), with matplotlib as an optional dependency
+- [ ] 18. Harder synthetic questions: 3-hop chains, distractor facts about similar entities, count/aggregate over many mentions; difficulty recorded in metadata
+- [ ] 19. Multi-document support: a `Corpus` of documents with per-document citations, searchable from the toolbox, CLI and `/ask`
+- [ ] 20. Document loaders for Markdown, HTML and PDF (optional dependency) with section titles and page numbers kept for citations
+- [ ] 21. Persistent indexes: save/load chunks and embeddings on disk, content-addressed, reused by the CLI and the HTTP service
+- [ ] 22. Conversation support: follow-up questions rewritten into standalone ones using session history; `/ask` session ids and web UI thread view
+- [ ] 23. Service hardening: request size limits, per-client rate limiting, concurrency cap, optional bearer token from an environment variable, structured JSON logs
+- [ ] 24. Packaging: `pyproject.toml` with extras (`gpu`, `server`, `eval`, `dev`), console scripts, ruff + mypy in CI
+- [ ] 25. `REPORT.md` template generated from eval and ablation outputs (tables, charts, limitations), clearly marked where real-model runs are still needed

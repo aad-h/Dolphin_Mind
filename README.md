@@ -1,4 +1,6 @@
 # DolphinMind
+[![tests](https://github.com/aad-h/Dolphin_Mind/actions/workflows/tests.yml/badge.svg)](https://github.com/aad-h/Dolphin_Mind/actions/workflows/tests.yml)
+
 **Efficient long-context processing for small language models using semantic retrieval**
 
 **DolphinMind** lets 1–7B models retrieve and reason over long documents by sending only the most relevant chunks to the model. On a needle-in-a-haystack benchmark it matches a native 64k context window while using ~88% fewer tokens.
@@ -361,6 +363,9 @@ notebooks/
 pip install -r requirements-dev.txt
 pytest
 ```
+
+The tests need no GPU, API key or model download; GitHub Actions runs them on Python 3.10
+and 3.13 for every push to `main` and every pull request (`.github/workflows/tests.yml`).
 
 > **Note on token counts:** the table above comes from `05_benchmark.ipynb`, which logged a fixed 3,500 / 4,000 tokens for DolphinMind / Truncated rather than measuring them. `run_benchmark.py` records the actual prompt length per query.
 
