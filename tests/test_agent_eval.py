@@ -18,8 +18,8 @@ from dolphinmind.agent import LLMError, OpenAICompatLLM, ScriptedLLM  # noqa: E4
 from dolphinmind.agent.multi import PLANNER_PROMPT, VERIFIER_PROMPT  # noqa: E402
 from dolphinmind.agent.tools import Document, Toolbox  # noqa: E402
 from dolphinmind.eval import EvalConfig, EvalItem, generate, run_eval, save_jsonl, write_csv  # noqa: E402
-from dolphinmind.eval.runner import (ANSWER_SYSTEM, CSV_FIELDS, MeteredLLM, estimate_tokens,  # noqa: E402
-                                     format_comparison, load_datasets, main)
+from dolphinmind.eval.runner import (ANSWER_SYSTEM, CSV_FIELDS, DocIndex, MeteredLLM,  # noqa: E402
+                                     estimate_tokens, format_comparison, load_datasets, main)
 from dolphinmind.evaluation import make_haystack  # noqa: E402
 from dolphinmind.retrieval import HashingEmbedder, SemanticRetriever, fixed_chunks  # noqa: E402
 
@@ -169,7 +169,7 @@ def test_run_eval_compares_all_systems(bench):
 def test_run_eval_validation(bench):
     llm = ReaderLLM(bench.items)
     with pytest.raises(ValueError, match="unknown system"):
-        run_eval(bench.items, {"hay": bench.text}, llm, ["bm25"])
+        run_eval(bench.items, {"hay": bench.text}, llm, ["nope"])
     with pytest.raises(ValueError, match="need an embedder"):
         run_eval(bench.items, {"hay": bench.text}, llm, ["rag"])
     with pytest.raises(ValueError, match="no document text"):
@@ -179,6 +179,30 @@ def test_run_eval_validation(bench):
     # react without an embedder falls back to grep-only tools
     run = run_eval(bench.items[:2], {"hay": bench.text}, llm, ["react"], CFG)
     assert len(run.rows) == 2
+
+
+def test_run_eval_retrieval_variants(bench):
+    docs, llm = {"hay": bench.text}, ReaderLLM(bench.items)
+    run = run_eval(bench.items, docs, llm, ["hybrid", "bm25", "truncation"], CFG, embedder=HashingEmbedder())
+    assert run.systems == ["truncation", "bm25", "hybrid"]  # canonical order
+    acc = {s: np.mean([x.fuzzy for x in run.scores(s)]) for s in run.systems}
+    assert acc["bm25"] > acc["truncation"] and acc["hybrid"] > acc["truncation"]
+    for s in run.scores("bm25") + run.scores("hybrid"):
+        assert len(s.citations) <= CFG.top_k and s.citations == sorted(s.citations)  # document order
+        assert not s.fuzzy or s.type == "unanswerable" or s.evidence_recall == 1.0
+
+    # bm25 needs no embedder; hybrid does
+    assert len(run_eval(bench.items[:2], docs, llm, ["bm25"], CFG).rows) == 2
+    with pytest.raises(ValueError, match="hybrid need an embedder"):
+        run_eval(bench.items, docs, llm, ["bm25", "hybrid"], CFG)
+
+
+def test_doc_index_hybrid_shares_single_retriever_indexes(bench):
+    idx = DocIndex(bench.text, CFG, HashingEmbedder())
+    semantic, bm25 = idx.semantic, idx.bm25
+    faiss_index = semantic.index
+    assert idx.hybrid is idx.hybrid and idx.hybrid.retrievers == [semantic, bm25]
+    assert semantic.index is faiss_index  # not embedded twice
 
 
 class MultiReaderLLM(ReaderLLM):
@@ -287,6 +311,17 @@ def test_cli_end_to_end(dataset, bench, tmp_path):
     assert len(rows) == 2 and {r["type"] for r in rows} == {"numeric"}
 
 
+def test_cli_bm25_never_loads_an_embedder(dataset, bench, tmp_path, monkeypatch):
+    def boom(name):
+        raise AssertionError("embedder loaded")
+
+    monkeypatch.setattr("dolphinmind.eval.runner._build_embedder", boom)
+    code, out, err = _main([str(dataset), "--systems", "truncation,bm25", "--quiet", "--n-boot", "50",
+                            "--out", str(tmp_path / "b.csv")], llm=ReaderLLM(bench.items))
+    assert code == 0, err
+    assert "| bm25 |" in out
+
+
 def test_cli_doc_override_and_missing_doc(tmp_path, bench):
     items = [EvalItem(**{**it.to_dict(), "doc_id": ""}) for it in bench.items[:2]]
     save_jsonl(items, tmp_path / "qs.jsonl")
@@ -303,7 +338,7 @@ def test_cli_doc_override_and_missing_doc(tmp_path, bench):
 
 def test_cli_bad_usage(dataset, tmp_path):
     with pytest.raises(SystemExit) as e:
-        _main([str(dataset), "--systems", "bm25"])
+        _main([str(dataset), "--systems", "nope"])
     assert e.value.code == 2
     code, _, err = _main([str(dataset), "--prices", "cheap"], llm=ScriptedLLM([]))
     assert code == 2 and "--prices" in err

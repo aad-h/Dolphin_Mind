@@ -6,6 +6,8 @@ Systems (all share one chat backend and the same context budget):
 * ``rag``          plain RAG: fixed word windows (no overlap, sentence-blind), top-k by
                    embedding similarity, pasted best-first
 * ``dolphinmind``  sentence-aware overlapping chunks, top-k, reassembled in document order
+* ``bm25``         the ``dolphinmind`` pipeline with BM25 keyword ranking instead of embeddings (opt-in)
+* ``hybrid``       the ``dolphinmind`` pipeline with both rankings fused by reciprocal rank (opt-in)
 * ``react``        :class:`~dolphinmind.agent.ReActAgent` with ``search_doc`` / ``grep`` /
                    ``read_section`` / ``calculator``, citing the chunks it read
 * ``multi``        :class:`~dolphinmind.agent.MultiAgent`: planner -> ReAct workers ->
@@ -38,14 +40,16 @@ from ..agent.llm import LLM, LLMError, Message
 from ..agent.multi import MultiAgent
 from ..agent.react import ReActAgent
 from ..agent.tools import Document, Toolbox
-from ..retrieval import HashingEmbedder, SemanticRetriever, fixed_chunks
+from ..retrieval import (BM25Retriever, HashingEmbedder, HybridRetriever, Retriever, SemanticRetriever,
+                         fixed_chunks)
 from .dataset import QUESTION_TYPES, UNANSWERABLE, EvalItem, check_evidence, load_jsonl
 from .metrics import QuestionScore, score_question, summarize
 
-SYSTEMS = ("truncation", "rag", "dolphinmind", "react", "multi")
-DEFAULT_SYSTEMS = SYSTEMS[:4]  # "multi" costs several LLM calls per question: opt in
+SYSTEMS = ("truncation", "rag", "dolphinmind", "bm25", "hybrid", "react", "multi")
+# opt-in: the retrieval variants, and "multi", which costs several LLM calls per question
+DEFAULT_SYSTEMS = ("truncation", "rag", "dolphinmind", "react")
 _AGENTS = frozenset({"react", "multi"})
-_NEEDS_EMBEDDER = frozenset({"rag", "dolphinmind"})
+_NEEDS_EMBEDDER = frozenset({"rag", "dolphinmind", "hybrid"})
 ERROR_ANSWER = "[error]"
 
 ANSWER_SYSTEM = (
@@ -122,6 +126,8 @@ class DocIndex:
         self.naive_chunks = fixed_chunks(text, cfg.chunk_size) or [text]
         self._semantic: Optional[SemanticRetriever] = None
         self._naive: Optional[SemanticRetriever] = None
+        self._bm25: Optional[BM25Retriever] = None
+        self._hybrid: Optional[HybridRetriever] = None
         self._toolbox: Optional[Toolbox] = None
         self._truncated: Optional[str] = None
 
@@ -147,6 +153,19 @@ class DocIndex:
         if self._naive is None:
             self._naive = SemanticRetriever(embedding_model=self._need_embedder()).build(self.naive_chunks)
         return self._naive
+
+    @property
+    def bm25(self) -> BM25Retriever:
+        if self._bm25 is None:
+            self._bm25 = BM25Retriever().build(self.doc.chunks)
+        return self._bm25
+
+    @property
+    def hybrid(self) -> HybridRetriever:
+        """Semantic + BM25 over the same chunks, sharing the two single-retriever indexes."""
+        if self._hybrid is None:
+            self._hybrid = HybridRetriever([self.semantic, self.bm25]).build(self.doc.chunks)
+        return self._hybrid
 
     def toolbox(self) -> Toolbox:
         """The agent's toolbox, reset for a new question (``search_doc`` only with an embedder)."""
@@ -183,10 +202,23 @@ def _rag(llm: LLM, idx: DocIndex, question: str) -> Prediction:
     return Prediction(_ask(llm, "\n\n".join(chunks), question), ids, chunks)
 
 
-def _dolphinmind(llm: LLM, idx: DocIndex, question: str) -> Prediction:
-    ids = sorted(i for i, _ in idx.semantic.search(question, idx.cfg.top_k))  # document order
+def _retrieve_and_ask(llm: LLM, idx: DocIndex, retriever: Retriever, question: str) -> Prediction:
+    """One prompt over the top-k sentence-aware chunks, reassembled in document order."""
+    ids = sorted(i for i, _ in retriever.search(question, idx.cfg.top_k))
     chunks = [idx.doc.chunks[i] for i in ids]
     return Prediction(_ask(llm, "\n\n".join(chunks), question), ids, chunks)
+
+
+def _dolphinmind(llm: LLM, idx: DocIndex, question: str) -> Prediction:
+    return _retrieve_and_ask(llm, idx, idx.semantic, question)
+
+
+def _bm25(llm: LLM, idx: DocIndex, question: str) -> Prediction:
+    return _retrieve_and_ask(llm, idx, idx.bm25, question)
+
+
+def _hybrid(llm: LLM, idx: DocIndex, question: str) -> Prediction:
+    return _retrieve_and_ask(llm, idx, idx.hybrid, question)
 
 
 def _react(llm: LLM, idx: DocIndex, question: str) -> Prediction:
@@ -202,7 +234,8 @@ def _multi(llm: LLM, idx: DocIndex, question: str) -> Prediction:
 
 
 _RUNNERS: Dict[str, Callable[[LLM, DocIndex, str], Prediction]] = {
-    "truncation": _truncation, "rag": _rag, "dolphinmind": _dolphinmind, "react": _react, "multi": _multi,
+    "truncation": _truncation, "rag": _rag, "dolphinmind": _dolphinmind, "bm25": _bm25, "hybrid": _hybrid,
+    "react": _react, "multi": _multi,
 }
 
 
@@ -349,9 +382,8 @@ def format_comparison(run: EvalRun, *, n_boot: int = 2000, seed: Optional[int] =
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="run_agent_eval.py",
-        description="Compare truncation, plain RAG, DolphinMind retrieval, the ReAct agent and (opt-in) the "
-                    "multi-agent on a JSONL "
-                    "benchmark. Writes a per-question CSV and a markdown summary with bootstrap CIs.",
+        description="Compare truncation, plain RAG, DolphinMind retrieval and the ReAct agent (opt-in: BM25 and "
+                    "hybrid retrieval, the multi-agent) on a JSONL benchmark. Writes a per-question CSV and a markdown summary with bootstrap CIs.",
     )
     p.add_argument("datasets", nargs="+", help="JSONL datasets; each item's document is <dir>/<doc_id>.txt")
     p.add_argument("--doc", help="use this text file for every item instead of <dir>/<doc_id>.txt")

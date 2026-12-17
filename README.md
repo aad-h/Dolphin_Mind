@@ -321,7 +321,7 @@ print(format_summary(summarize(scores)))   # | group | n | exact | fuzzy | ... w
 
 ### Comparing systems
 
-`run_agent_eval.py` runs four systems (plus the opt-in `multi`) on a JSONL benchmark with the same chat
+`run_agent_eval.py` runs four systems (plus the opt-in `bm25`, `hybrid` and `multi`) on a JSONL benchmark with the same chat
 backend and the same context budget, then writes a per-question CSV and a markdown
 summary (mean [95% bootstrap CI] per system, plus accuracy per question type):
 
@@ -330,6 +330,8 @@ summary (mean [95% bootstrap CI] per system, plus accuracy per question type):
 | `truncation` | the first `top_k × chunk_size` words of the document |
 | `rag` | plain RAG: fixed word windows (no overlap, sentence-blind), top-k by similarity, best first |
 | `dolphinmind` | sentence-aware overlapping chunks, top-k, reassembled in document order |
+| `bm25` | opt-in: same chunks and order as `dolphinmind`, ranked by BM25 keywords; needs no embedder |
+| `hybrid` | opt-in: same again, semantic and BM25 rankings fused (RRF) |
 | `react` | the DolphinAgent tool loop (`search_doc`, `grep`, `read_section`, `calculator`) with citations |
 | `multi` | opt-in: planner → ReAct workers → verifier → synthesis (`MultiAgent`); several LLM calls per question |
 
@@ -340,7 +342,7 @@ python run_agent_eval.py data/haystack20000.jsonl --model gpt-4o-mini --prices 0
 ```
 
 Each item's document is read from `<dataset dir>/<doc_id>.txt` (what the generator
-writes) or `--doc book.txt`. Useful flags: `--systems react,dolphinmind`,
+writes) or `--doc book.txt`. Useful flags: `--systems dolphinmind,bm25,hybrid`,
 `--types multi_hop`, `--limit 20`, `--top-k`, `--chunk-size`, `--max-steps`,
 `--embedder hashing` (offline bag-of-words instead of MiniLM). For the single-pass
 systems `evidence_recall` is retrieval recall (did the evidence reach the model?).
