@@ -18,6 +18,12 @@ Single-pass systems "cite" the context they were given, so for them
 for the agents it is citation faithfulness. ``context_words`` defaults to
 ``top_k * chunk_size`` so truncation gets the same word budget as retrieval.
 
+With a reranker (``--rerank cross-encoder|llm``) every retrieval system (``rag``,
+``dolphinmind``, ``bm25``, ``hybrid`` and the agents' ``search_doc``) reads its ranking to
+``rerank_depth`` candidates and keeps the top-k the reranker scores highest; an LLM
+reranker's calls go through the same metered backend, so they count towards each
+question's tokens. ``truncation`` is unaffected.
+
 Token counts come from the backend's own usage counter when it has one
 (:class:`~dolphinmind.agent.OpenAICompatLLM`); otherwise they are estimated at
 ~4 characters per token and the summary says so. Questions whose backend call
@@ -33,13 +39,14 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, TextIO, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, TextIO, Tuple, Union
 
 from ..agent.budget import estimate_tokens, metered_chat, reports_usage  # noqa: F401 - estimate_tokens re-exported
 from ..agent.llm import LLM, LLMError, Message
 from ..agent.multi import MultiAgent
 from ..agent.react import ReActAgent
 from ..agent.tools import Document, Toolbox
+from ..rerank import CrossEncoderReranker, LLMReranker, Reranker, rerank
 from ..retrieval import (BM25Retriever, HashingEmbedder, HybridRetriever, Retriever, SemanticRetriever,
                          fixed_chunks)
 from .dataset import QUESTION_TYPES, UNANSWERABLE, EvalItem, check_evidence, load_jsonl
@@ -51,6 +58,9 @@ DEFAULT_SYSTEMS = ("truncation", "rag", "dolphinmind", "react")
 _AGENTS = frozenset({"react", "multi"})
 _NEEDS_EMBEDDER = frozenset({"rag", "dolphinmind", "hybrid"})
 ERROR_ANSWER = "[error]"
+RERANKERS = ("none", "cross-encoder", "llm")
+# a Reranker, or a factory given the run's metered backend (so LLM reranking calls are counted)
+RerankerSpec = Union[Reranker, Callable[[LLM], Reranker], None]
 
 ANSWER_SYSTEM = (
     "Answer the question using only the context. Reply with the short answer and nothing else. "
@@ -70,12 +80,13 @@ class EvalConfig:
     max_steps: int = 6
     prices: Optional[Tuple[float, float]] = None  # USD per 1M (input, output) tokens
     max_errors: int = 5
+    rerank_depth: int = 20  # candidates read from the base ranking when a reranker is set
 
     def __post_init__(self) -> None:
         if self.overlap >= self.chunk_size:
             raise ValueError("overlap must be smaller than chunk_size")
-        if min(self.chunk_size, self.top_k, self.max_steps) < 1:
-            raise ValueError("chunk_size, top_k and max_steps must be >= 1")
+        if min(self.chunk_size, self.top_k, self.max_steps, self.rerank_depth) < 1:
+            raise ValueError("chunk_size, top_k, max_steps and rerank_depth must be >= 1")
         if self.context_words is not None and self.context_words < 1:
             raise ValueError("context_words must be >= 1")
 
@@ -118,10 +129,15 @@ class MeteredLLM:
 # -- per-document indexes ------------------------------------------------------------
 
 class DocIndex:
-    """Chunkings and embedding indexes for one document, built lazily once and shared by all questions."""
+    """Chunkings and embedding indexes for one document, built lazily once and shared by all questions.
 
-    def __init__(self, text: str, cfg: EvalConfig, embedder: Any = None):
-        self.text, self.cfg, self.embedder = text, cfg, embedder
+    The ``semantic`` / ``naive`` / ``bm25`` / ``hybrid`` properties are the plain rankings;
+    :meth:`ranked` is what the systems search, i.e. the same ranking behind ``reranker`` if one is set.
+    """
+
+    def __init__(self, text: str, cfg: EvalConfig, embedder: Any = None, reranker: Optional[Reranker] = None):
+        self.text, self.cfg, self.embedder, self.reranker = text, cfg, embedder, reranker
+        self._ranked: Dict[str, Retriever] = {}
         self.doc = Document(text, cfg.chunk_size, cfg.overlap)
         self.naive_chunks = fixed_chunks(text, cfg.chunk_size) or [text]
         self._semantic: Optional[SemanticRetriever] = None
@@ -167,10 +183,16 @@ class DocIndex:
             self._hybrid = HybridRetriever([self.semantic, self.bm25]).build(self.doc.chunks)
         return self._hybrid
 
+    def ranked(self, name: str) -> Retriever:
+        """The retriever named ``semantic``, ``naive``, ``bm25`` or ``hybrid``, reranked when a reranker is set."""
+        if name not in self._ranked:
+            self._ranked[name] = rerank(getattr(self, name), self.reranker, self.cfg.rerank_depth)
+        return self._ranked[name]
+
     def toolbox(self) -> Toolbox:
         """The agent's toolbox, reset for a new question (``search_doc`` uses BM25 without an embedder)."""
         if self._toolbox is None:
-            self._toolbox = Toolbox(self.doc, self.semantic if self.embedder is not None else self.bm25)
+            self._toolbox = Toolbox(self.doc, self.ranked("semantic" if self.embedder is not None else "bm25"))
         self._toolbox.reset()
         return self._toolbox
 
@@ -197,7 +219,7 @@ def _truncation(llm: LLM, idx: DocIndex, question: str) -> Prediction:
 
 
 def _rag(llm: LLM, idx: DocIndex, question: str) -> Prediction:
-    ids = [i for i, _ in idx.naive.search(question, idx.cfg.top_k)]  # best first
+    ids = [i for i, _ in idx.ranked("naive").search(question, idx.cfg.top_k)]  # best first
     chunks = [idx.naive_chunks[i] for i in ids]
     return Prediction(_ask(llm, "\n\n".join(chunks), question), ids, chunks)
 
@@ -210,15 +232,15 @@ def _retrieve_and_ask(llm: LLM, idx: DocIndex, retriever: Retriever, question: s
 
 
 def _dolphinmind(llm: LLM, idx: DocIndex, question: str) -> Prediction:
-    return _retrieve_and_ask(llm, idx, idx.semantic, question)
+    return _retrieve_and_ask(llm, idx, idx.ranked("semantic"), question)
 
 
 def _bm25(llm: LLM, idx: DocIndex, question: str) -> Prediction:
-    return _retrieve_and_ask(llm, idx, idx.bm25, question)
+    return _retrieve_and_ask(llm, idx, idx.ranked("bm25"), question)
 
 
 def _hybrid(llm: LLM, idx: DocIndex, question: str) -> Prediction:
-    return _retrieve_and_ask(llm, idx, idx.hybrid, question)
+    return _retrieve_and_ask(llm, idx, idx.ranked("hybrid"), question)
 
 
 def _react(llm: LLM, idx: DocIndex, question: str) -> Prediction:
@@ -260,6 +282,8 @@ class EvalRow:
 class EvalRun:
     rows: List[EvalRow]
     tokens_estimated: bool = False
+    rerank: str = ""  # reranker name, empty when retrieval was not reranked
+    rerank_depth: int = 0
 
     def scores(self, system: Optional[str] = None) -> List[QuestionScore]:
         return [r.score for r in self.rows if system is None or r.score.system == system]
@@ -278,8 +302,12 @@ def run_eval(
     cfg: Optional[EvalConfig] = None,
     embedder: Any = None,
     progress: Optional[Callable[[int, int, EvalRow], None]] = None,
+    reranker: RerankerSpec = None,
 ) -> EvalRun:
     """Run every system on every item; ``docs`` maps ``doc_id`` to document text.
+
+    ``reranker`` reranks every retrieval system's candidates (see the module docstring); pass a
+    factory taking the metered backend, e.g. ``LLMReranker``, to have its calls counted per question.
 
     Raises ``ValueError`` for unknown systems, missing documents or a missing
     embedder, and :class:`~dolphinmind.agent.llm.LLMError` once more than
@@ -294,13 +322,17 @@ def run_eval(
         raise ValueError(f"no document text for doc_id(s): {', '.join(map(repr, missing))}")
 
     metered = MeteredLLM(llm)
+    if not set(systems) - {"truncation"}:
+        reranker = None  # nothing retrieves
+    if reranker is not None and (isinstance(reranker, type) or not hasattr(reranker, "score")):
+        reranker = reranker(metered)  # a factory (e.g. the LLMReranker class) over the metered backend
     indexes: Dict[str, DocIndex] = {}
     rows: List[EvalRow] = []
     errors, total = 0, len(items) * len(systems)
     for item in items:
         idx = indexes.get(item.doc_id)
         if idx is None:
-            idx = indexes[item.doc_id] = DocIndex(docs[item.doc_id], cfg, embedder)
+            idx = indexes[item.doc_id] = DocIndex(docs[item.doc_id], cfg, embedder, reranker)
         for system in systems:
             (p0, c0), t0 = metered.snapshot(), time.perf_counter()
             error = ""
@@ -321,7 +353,9 @@ def run_eval(
             rows.append(EvalRow(score, item.doc_id, error))
             if progress:
                 progress(len(rows), total, rows[-1])
-    return EvalRun(rows, tokens_estimated=metered.estimated)
+    name = getattr(reranker, "name", "rerank") if reranker is not None else ""
+    return EvalRun(rows, tokens_estimated=metered.estimated, rerank=name,
+                   rerank_depth=cfg.rerank_depth if reranker is not None else 0)
 
 
 # -- reporting -----------------------------------------------------------------------
@@ -370,6 +404,9 @@ def format_comparison(run: EvalRun, *, n_boot: int = 2000, seed: Optional[int] =
                 cell(summ[t]["fuzzy"], "fuzzy") if t in summ else "n/a" for t in types) + " |")
 
     notes = ["Cells are mean [95% bootstrap CI]; evidence_recall is retrieval recall for single-pass systems."]
+    if run.rerank:
+        notes.append(f"Retrieval reranked by {run.rerank} from the top {run.rerank_depth} candidates "
+                     "(truncation unaffected).")
     if run.tokens_estimated:
         notes.append("Token counts are estimated (~4 chars/token); the backend reported no usage.")
     if n_err := sum(1 for r in run.rows if r.error):
@@ -401,6 +438,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--overlap", type=int, default=64, help="DolphinMind/agent chunk overlap (default: 64)")
     p.add_argument("--top-k", type=int, default=5, help="retrieved chunks (default: 5)")
     p.add_argument("--context-words", type=int, help="truncation budget (default: top-k * chunk-size)")
+    p.add_argument("--rerank", choices=RERANKERS, default="none",
+                   help="rerank retrieved candidates: cross-encoder (ms-marco-MiniLM-L-6-v2, downloads once) or "
+                        "llm (the chat backend rates each candidate 0-10; one call per candidate)")
+    p.add_argument("--rerank-depth", type=int, default=20,
+                   help="candidates read from the base ranking before reranking (default: 20)")
+    p.add_argument("--rerank-model", default="cross-encoder/ms-marco-MiniLM-L-6-v2",
+                   help="cross-encoder model for --rerank cross-encoder")
     p.add_argument("--max-steps", type=int, default=6, help="agent tool-call budget (default: 6)")
     p.add_argument("--prices", help="USD per 1M tokens as IN,OUT (e.g. 0.15,0.60) to report cost")
     p.add_argument("--max-errors", type=int, default=5, help="abort after this many backend errors (default: 5)")
@@ -460,9 +504,17 @@ def _build_embedder(name: str) -> Any:
     return SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2", device="cpu")
 
 
+def _build_reranker(args: argparse.Namespace) -> RerankerSpec:
+    if args.rerank == "llm":
+        return LLMReranker  # built on the run's metered backend
+    if args.rerank == "cross-encoder":
+        return CrossEncoderReranker(model_name=args.rerank_model)
+    return None
+
+
 def main(argv: Optional[List[str]] = None, *, llm: Optional[LLM] = None, embedder: Any = None,
-         stdout: TextIO = sys.stdout, stderr: TextIO = sys.stderr) -> int:
-    """Run the comparison. ``llm``/``embedder`` override the CLI choices (tests, notebooks).
+         reranker: RerankerSpec = None, stdout: TextIO = sys.stdout, stderr: TextIO = sys.stderr) -> int:
+    """Run the comparison. ``llm``/``embedder``/``reranker`` override the CLI choices (tests, notebooks).
 
     Returns 0 on success, 1 on a backend failure, 2 on bad usage or input.
     """
@@ -473,7 +525,7 @@ def main(argv: Optional[List[str]] = None, *, llm: Optional[LLM] = None, embedde
         parser.error(f"--systems must be a subset of {','.join(SYSTEMS)}")
     try:
         cfg = EvalConfig(args.chunk_size, args.overlap, args.top_k, args.context_words, args.max_steps,
-                         _parse_prices(args.prices) if args.prices else None, args.max_errors)
+                         _parse_prices(args.prices) if args.prices else None, args.max_errors, args.rerank_depth)
         items, docs = load_datasets(args.datasets, args.doc)
     except (OSError, ValueError) as e:
         print(f"error: {e}", file=stderr)
@@ -496,6 +548,8 @@ def main(argv: Optional[List[str]] = None, *, llm: Optional[LLM] = None, embedde
         llm = llm or _build_llm(args)
         if embedder is None and (_NEEDS_EMBEDDER.intersection(systems) or _AGENTS.intersection(systems)):
             embedder = _build_embedder(args.embedder)
+        if reranker is None and set(systems) - {"truncation"}:
+            reranker = _build_reranker(args)
     except (OSError, ValueError, ImportError) as e:
         print(f"error: {e}", file=stderr)
         return 2
@@ -506,7 +560,7 @@ def main(argv: Optional[List[str]] = None, *, llm: Optional[LLM] = None, embedde
         print(f"[{i}/{n}] {mark} {s.system:<11} {s.id}: {s.prediction[:60]!r}", file=stderr)
 
     try:
-        run = run_eval(items, docs, llm, systems, cfg, embedder, None if args.quiet else progress)
+        run = run_eval(items, docs, llm, systems, cfg, embedder, None if args.quiet else progress, reranker)
     except LLMError as e:
         print(f"error: {e}", file=stderr)
         return 1

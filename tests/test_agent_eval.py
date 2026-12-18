@@ -21,6 +21,7 @@ from dolphinmind.eval import EvalConfig, EvalItem, generate, run_eval, save_json
 from dolphinmind.eval.runner import (ANSWER_SYSTEM, CSV_FIELDS, DocIndex, MeteredLLM,  # noqa: E402
                                      estimate_tokens, format_comparison, load_datasets, main)
 from dolphinmind.evaluation import make_haystack  # noqa: E402
+from dolphinmind.rerank import RERANK_SYSTEM, LLMReranker  # noqa: E402
 from dolphinmind.retrieval import HashingEmbedder, SemanticRetriever, fixed_chunks  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -373,3 +374,125 @@ def test_script_help():
     res = subprocess.run([sys.executable, str(ROOT / "run_agent_eval.py"), "--help"],
                          capture_output=True, text=True, cwd=ROOT)
     assert res.returncode == 0 and "--systems" in res.stdout
+
+
+# -- reranking ---------------------------------------------------------------------------
+
+class _Oracle:
+    """Fake reranker that knows the gold evidence: score = evidence sentences in the passage."""
+
+    name = "oracle"
+
+    def __init__(self, items):
+        self.by_q, self.calls = {it.question: it for it in items}, 0
+
+    def score(self, query, passages):
+        self.calls += 1
+        ev = [_squash(e) for e in self.by_q[query].evidence]
+        return [float(sum(e in _squash(p) for e in ev)) for p in passages]
+
+
+class RerankReaderLLM(ReaderLLM):
+    """ReaderLLM that also answers LLMReranker prompts: 10 if the passage holds gold evidence, else 0."""
+
+    def __init__(self, items):
+        super().__init__(items)
+        self.rerank_calls = 0
+
+    def chat(self, messages):
+        if messages[0]["content"] == RERANK_SYSTEM:
+            self.rerank_calls += 1
+            body = messages[1]["content"]
+            question = re.search(r"Question: (.*?)\n", body).group(1)
+            passage = _squash(body.split("Passage:", 1)[1])
+            return "10" if any(_squash(e)[:60] in passage for e in self.by_q[question].evidence) else "0"
+        return super().chat(messages)
+
+
+TIGHT = EvalConfig(chunk_size=64, overlap=16, top_k=1, rerank_depth=50)
+
+
+def test_run_eval_reranks_every_retrieval_system(bench):
+    docs = {"hay": bench.text}
+    single = [it for it in bench.items if it.type == "single_hop"]
+    plain = run_eval(single, docs, ReaderLLM(single), ["bm25"], TIGHT)
+    oracle = _Oracle(single)
+    run = run_eval(single, docs, ReaderLLM(single), ["truncation", "rag", "dolphinmind", "bm25", "hybrid", "react"],
+                   TIGHT, embedder=HashingEmbedder(), reranker=oracle)
+    assert run.rerank == "oracle" and run.rerank_depth == 50 and oracle.calls > 0
+    for system in ("dolphinmind", "bm25", "hybrid"):
+        assert all(s.fuzzy and s.evidence_recall == 1.0 for s in run.scores(system)), system
+    md = format_comparison(run, n_boot=50)
+    assert "reranked by oracle from the top 50 candidates" in md
+    assert "reranked" not in format_comparison(plain, n_boot=50)
+
+
+def test_doc_index_reranks_toolbox_and_keeps_plain_rankings(bench):
+    idx = DocIndex(bench.text, CFG, None, _Oracle(bench.items))
+    assert idx.ranked("bm25") is idx.ranked("bm25") and idx.ranked("bm25").base is idx.bm25
+    assert idx.toolbox().retriever is idx.ranked("bm25") and idx.toolbox().retriever.name == "bm25+oracle"
+    plain = DocIndex(bench.text, CFG)
+    assert plain.ranked("bm25") is plain.bm25
+    with pytest.raises(ValueError):
+        EvalConfig(rerank_depth=0)
+
+
+def test_llm_reranker_factory_is_metered(bench):
+    docs = {"hay": bench.text}
+    items = [it for it in bench.items if it.type == "single_hop"][:3]
+    llm = RerankReaderLLM(items)
+    run = run_eval(items, docs, llm, ["bm25"], EvalConfig(chunk_size=64, overlap=16, top_k=1, rerank_depth=5),
+                   reranker=LLMReranker)
+    plain = run_eval(items, docs, ReaderLLM(items), ["bm25"], EvalConfig(chunk_size=64, overlap=16, top_k=1))
+    assert run.rerank == "llm" and 0 < llm.rerank_calls <= 5 * len(items)
+    for r, p in zip(run.scores(), plain.scores()):
+        assert r.prompt_tokens > p.prompt_tokens  # judge calls are counted per question
+    assert all(s.fuzzy for s in run.scores())
+
+
+def test_rerank_skipped_when_nothing_retrieves(bench):
+    run = run_eval(bench.items[:2], {"hay": bench.text}, ReaderLLM(bench.items), ["truncation"], CFG,
+                   reranker=LLMReranker)
+    assert run.rerank == "" and "reranked" not in format_comparison(run, n_boot=20)
+
+
+def test_cli_rerank_flags(dataset, bench, tmp_path, monkeypatch):
+    made = {}
+
+    class FakeCE(_Oracle):
+        name = "cross-encoder"
+
+        def __init__(self, model_name):
+            super().__init__(bench.items)
+            made["model"] = model_name
+
+    monkeypatch.setattr("dolphinmind.eval.runner.CrossEncoderReranker", FakeCE)
+    code, out, err = _main([str(dataset), "--systems", "bm25", "--rerank", "cross-encoder", "--rerank-model", "m/x",
+                            "--rerank-depth", "7", "--quiet", "--n-boot", "20", "--out", str(tmp_path / "c.csv")],
+                           llm=ReaderLLM(bench.items))
+    assert code == 0, err
+    assert made == {"model": "m/x"} and "reranked by cross-encoder from the top 7" in out
+
+    code, out, err = _main([str(dataset), "--systems", "bm25", "--rerank", "llm", "--limit", "2", "--quiet",
+                            "--n-boot", "20", "--out", str(tmp_path / "l.csv")], llm=RerankReaderLLM(bench.items))
+    assert code == 0, err
+    assert "reranked by llm" in out
+
+    code, _, err = _main([str(dataset), "--rerank-depth", "0"], llm=ScriptedLLM([]))
+    assert code == 2 and "rerank_depth" in err
+    with pytest.raises(SystemExit):
+        _main([str(dataset), "--rerank", "magic"])
+
+
+def test_reranking_recovers_evidence_buried_under_keyword_distractors():
+    # BM25's top chunk repeats the question's words; the answer sits in a lower-ranked chunk
+    distractor = "The vault code of the old mill was a vault code puzzle, and every vault code guess failed. "
+    filler = "Rain fell on the hills while the miller slept. "
+    text = distractor * 2 + filler * 20 + "The code that opens the vault is ZX81. " + filler * 20
+    item = EvalItem("q1", "What is the vault code?", "ZX81", "single_hop", ["The code that opens the vault is ZX81."],
+                    doc_id="d")
+    cfg = EvalConfig(chunk_size=24, overlap=4, top_k=1, rerank_depth=10)
+    plain = run_eval([item], {"d": text}, ReaderLLM([item]), ["bm25"], cfg).scores()[0]
+    reranked = run_eval([item], {"d": text}, ReaderLLM([item]), ["bm25"], cfg, reranker=_Oracle([item])).scores()[0]
+    assert not plain.fuzzy and plain.evidence_recall == 0.0
+    assert reranked.fuzzy and reranked.evidence_recall == 1.0

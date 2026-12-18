@@ -364,7 +364,10 @@ python run_agent_eval.py data/haystack20000.jsonl --model gpt-4o-mini --prices 0
 Each item's document is read from `<dataset dir>/<doc_id>.txt` (what the generator
 writes) or `--doc book.txt`. Useful flags: `--systems dolphinmind,bm25,hybrid`,
 `--types multi_hop`, `--limit 20`, `--top-k`, `--chunk-size`, `--max-steps`,
-`--embedder hashing` (offline bag-of-words instead of MiniLM). For the single-pass
+`--embedder hashing` (offline bag-of-words instead of MiniLM),
+`--rerank cross-encoder|llm` with `--rerank-depth 20` (every retrieval system, including the
+agents' `search_doc`, reads 20 candidates and keeps the top-k the reranker prefers; LLM
+judge calls count towards each question's tokens). For the single-pass
 systems `evidence_recall` is retrieval recall (did the evidence reach the model?).
 Tokens come from the API's reported usage, or are estimated at ~4 chars/token
 (flagged in the summary) for local models; backend errors count as wrong answers.
