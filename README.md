@@ -82,6 +82,19 @@ tool description shown to the model follows the retriever (its `description` att
 without a retriever `search_doc` is not offered at all. `default_retriever()` is BM25,
 `default_retriever(SemanticRetriever())` the hybrid above.
 
+Any retriever can also be reranked: `RerankingRetriever` reads the base ranking to
+`depth` candidates and keeps the `top_k` a stronger model scores highest (ties keep the
+base order). `CrossEncoderReranker` uses a sentence-transformers cross-encoder
+(`ms-marco-MiniLM-L-6-v2`, imported lazily, downloads on first use); `LLMReranker` asks
+any chat backend for a 0–10 relevance score per passage (one call each). Anything with
+`score(query, passages) -> list[float]` and a `name` works as a reranker.
+
+```python
+from dolphinmind import BM25Retriever, CrossEncoderReranker, RerankingRetriever
+
+retriever = RerankingRetriever(BM25Retriever(), CrossEncoderReranker(), depth=30)
+```
+
 ### Agent with an API model (no GPU)
 
 `OpenAICompatLLM` drives the DolphinAgent ReAct loop with any OpenAI-compatible
@@ -361,6 +374,7 @@ Tokens come from the API's reported usage, or are estimated at ~4 chars/token
 ```
 dolphinmind/
   retrieval.py     # sentence-aware chunking + semantic (FAISS), BM25 and hybrid retrievers
+  rerank.py        # cross-encoder / LLM rerankers and the retrieve-many-then-rerank wrapper
   models.py        # Qwen2.5-3B / SmolLM3-3B (YaRN) loading and generation
   evaluation.py    # needles, haystack builder, scoring, Cohen's d
   agent/           # DolphinAgent: LLM backends, tools, ReAct loop with citations,
