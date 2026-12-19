@@ -373,6 +373,28 @@ systems `evidence_recall` is retrieval recall (did the evidence reach the model?
 Tokens come from the API's reported usage, or are estimated at ~4 chars/token
 (flagged in the summary) for local models; backend errors count as wrong answers.
 
+### Ablations
+
+`run_ablation.py` crosses chunk size, top-k, agent step budget, retriever and reranker with a
+set of systems, and evaluates every cell on the same questions:
+
+```bash
+python run_ablation.py data/haystack20000.jsonl --systems retrieve,react \
+    --chunk-sizes 128,256 --top-ks 3,5 --max-steps 4,8 --retrievers bm25,hybrid --rerankers none,llm \
+    --embedder hashing --model gpt-4o-mini
+# -> results/ablation.csv (cell x question, appended as it runs) and results/ablation.md
+python run_ablation.py ... --dry-run   # list the cells and the number of evaluations first
+```
+
+Each system varies only along the axes that affect it (truncation: chunk size × top-k;
+`retrieve`, the single-pass pipeline: plus retriever and reranker; `react` / `multi`: chunk size,
+step budget, retriever and reranker, since the agent picks `k` per `search_doc` call), so
+the grid is deduplicated before anything runs and chunk embeddings are shared between cells
+with the same chunking. Overlap is `--overlap-ratio` × chunk size (default 0.25). Rows are
+written as each question finishes: after an interruption or a backend abort, rerunning the
+same command resumes where it stopped and retries failed questions (`--fresh` starts over).
+The markdown table has one row per cell with bootstrap 95% CIs; incomplete cells are marked.
+
 ## Project structure
 
 ```
@@ -386,9 +408,10 @@ dolphinmind/
                    # tracing (in-memory spans + OpenTelemetry export), CLI
   server/          # FastAPI service: document + response caches, /ask, SSE /ask/stream, /traces
   eval/            # benchmark JSONL schema, synthetic question generator, metrics + bootstrap CIs,
-                   # system comparison runner
+                   # system comparison runner, ablation grid
 run_benchmark.py   # reproduces the results table
 run_agent_eval.py  # truncation vs plain RAG vs DolphinMind vs ReAct agent -> CSV + summary
+run_ablation.py    # resumable grid over chunk size, top-k, steps, retriever, reranker -> CSV + table
 Dockerfile         # CPU-only image of the HTTP service (requirements-server.txt)
 tests/             # GPU-free unit tests (pytest)
 notebooks/

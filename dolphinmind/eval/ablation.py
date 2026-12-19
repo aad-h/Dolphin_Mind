@@ -1,0 +1,454 @@
+"""Ablation grid over the eval runner: ``python run_ablation.py data/hay.jsonl --chunk-sizes 128,256``.
+
+Axes: chunk size, top-k, agent step budget, retriever and reranker, crossed with a set of
+systems. Each system only varies along the axes that affect it, so the grid is deduplicated
+into *cells* before anything runs:
+
+==============  =====================================================
+system          axes it varies along
+==============  =====================================================
+``truncation``  chunk size, top-k (the word budget is their product)
+``rag``         chunk size, top-k, reranker
+``retrieve``    chunk size, top-k, retriever, reranker (single-pass pipeline: ``dolphinmind``
+                for ``semantic``, ``bm25`` or ``hybrid``)
+``react``       chunk size, step budget, retriever, reranker (behind ``search_doc``)
+``multi``       the same as ``react``
+==============  =====================================================
+
+The agents pick ``k`` in each ``search_doc`` call themselves, so top-k does not apply to them.
+
+Chunk overlap is ``overlap_ratio * chunk_size``. Rows are appended to the CSV as each question
+finishes, so an interrupted or aborted run resumes where it stopped when started again with
+the same ``--out`` (questions whose backend call failed are retried); ``--fresh`` starts over.
+The markdown summary is rebuilt from the whole CSV: one row per cell with bootstrap 95% CIs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import itertools
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, TextIO, Tuple
+
+from ..agent.budget import reports_usage
+from ..agent.llm import LLM, LLMError
+from ..rerank import CrossEncoderReranker, LLMReranker
+from .dataset import QUESTION_TYPES, EvalItem, check_evidence
+from .metrics import bootstrap_ci
+from .runner import (CSV_FIELDS, RERANKERS, SEARCH_RETRIEVERS, EvalConfig, EvalRow, RerankerSpec, _build_embedder,
+                     _build_llm, _parse_prices, load_datasets, run_eval)
+
+ABLATION_SYSTEMS = ("truncation", "rag", "retrieve", "react", "multi")
+DEFAULT_ABLATION_SYSTEMS = ("retrieve", "react")
+RETRIEVE_SYSTEM = {"semantic": "dolphinmind", "bm25": "bm25", "hybrid": "hybrid"}  # runner system per retriever
+AXES = ("chunk_size", "top_k", "max_steps", "retriever", "rerank")
+_VARIES: Dict[str, frozenset] = {
+    "truncation": frozenset({"chunk_size", "top_k"}),
+    "rag": frozenset({"chunk_size", "top_k", "rerank"}),
+    "retrieve": frozenset({"chunk_size", "top_k", "retriever", "rerank"}),
+    "react": frozenset(AXES) - {"top_k"},  # the agent chooses k per search_doc call
+    "multi": frozenset(AXES) - {"top_k"},
+}
+PARAM_FIELDS = ("system",) + AXES
+ABLATION_CSV_FIELDS = PARAM_FIELDS + tuple(f for f in CSV_FIELDS if f != "system")
+_RESULT_KEY = ("doc_id", "id")
+
+
+@dataclass(frozen=True)
+class Cell:
+    """One deduplicated point of the grid for one system; axes that don't affect the system are ``None``."""
+
+    system: str
+    chunk_size: int
+    top_k: Optional[int] = None
+    max_steps: Optional[int] = None
+    retriever: Optional[str] = None
+    rerank: Optional[str] = None
+
+    def params(self) -> Dict[str, str]:
+        """CSV values of :data:`PARAM_FIELDS` (empty string for an axis the system ignores)."""
+        return {f: "" if getattr(self, f) is None else str(getattr(self, f)) for f in PARAM_FIELDS}
+
+    @property
+    def key(self) -> Tuple[str, ...]:
+        return tuple(self.params()[f] for f in PARAM_FIELDS)
+
+    @property
+    def runner_system(self) -> str:
+        """The :mod:`~dolphinmind.eval.runner` system that evaluates this cell."""
+        return RETRIEVE_SYSTEM[self.retriever or "bm25"] if self.system == "retrieve" else self.system
+
+    @property
+    def needs_embedder(self) -> bool:
+        return self.system == "rag" or self.retriever in ("semantic", "hybrid")
+
+    def config(self, overlap_ratio: float, **shared: Any) -> EvalConfig:
+        """The :class:`EvalConfig` for this cell; ``shared`` holds the knobs common to the whole grid."""
+        overlap = int(self.chunk_size * overlap_ratio)
+        return EvalConfig(chunk_size=self.chunk_size, overlap=overlap, top_k=self.top_k or EvalConfig.top_k,
+                          max_steps=self.max_steps or EvalConfig.max_steps,
+                          search_retriever=self.retriever if self.system in ("react", "multi") else None, **shared)
+
+
+@dataclass
+class AblationGrid:
+    """The axes to cross; :meth:`cells` expands and deduplicates them per system."""
+
+    chunk_sizes: Sequence[int] = (128, 256)
+    top_ks: Sequence[int] = (3, 5)
+    max_steps: Sequence[int] = (6,)
+    retrievers: Sequence[str] = ("bm25",)
+    rerankers: Sequence[str] = ("none",)
+    systems: Sequence[str] = DEFAULT_ABLATION_SYSTEMS
+    overlap_ratio: float = 0.25
+
+    def __post_init__(self) -> None:
+        axes = {"chunk_sizes": self.chunk_sizes, "top_ks": self.top_ks, "max_steps": self.max_steps,
+                "retrievers": self.retrievers, "rerankers": self.rerankers, "systems": self.systems}
+        if empty := [name for name, values in axes.items() if not values]:
+            raise ValueError(f"empty axis: {', '.join(empty)}")
+        if min(*self.chunk_sizes, *self.top_ks, *self.max_steps) < 1:
+            raise ValueError("chunk sizes, top-k values and step budgets must be >= 1")
+        for name, values, allowed in (("system", self.systems, ABLATION_SYSTEMS),
+                                      ("retriever", self.retrievers, SEARCH_RETRIEVERS),
+                                      ("reranker", self.rerankers, RERANKERS)):
+            if bad := [v for v in values if v not in allowed]:
+                raise ValueError(f"unknown {name}(s): {', '.join(bad)}; choose from {', '.join(allowed)}")
+        if not 0 <= self.overlap_ratio < 1:
+            raise ValueError("overlap_ratio must be in [0, 1)")
+
+    def cells(self) -> List[Cell]:
+        """Every distinct cell, systems in the given order, then the axes in grid order."""
+        out: List[Cell] = []
+        seen: Set[Cell] = set()
+        for system in self.systems:
+            varies = _VARIES[system]
+            for cs, k, steps, ret, rr in itertools.product(self.chunk_sizes, self.top_ks, self.max_steps,
+                                                           self.retrievers, self.rerankers):
+                cell = Cell(system, cs,
+                            k if "top_k" in varies else None,
+                            steps if "max_steps" in varies else None,
+                            ret if "retriever" in varies else None,
+                            rr if "rerank" in varies else None)
+                if cell not in seen:
+                    seen.add(cell)
+                    out.append(cell)
+        return out
+
+
+# -- results file --------------------------------------------------------------------
+
+def _row_key(row: Dict[str, str]) -> Tuple[Tuple[str, ...], str, str]:
+    return tuple(row[f] for f in PARAM_FIELDS), row["doc_id"], row["id"]
+
+
+def read_results(path: str | Path) -> List[Dict[str, str]]:
+    """Rows of an ablation CSV (``[]`` if it doesn't exist); raises ``ValueError`` on a foreign header."""
+    path = Path(path)
+    if not path.exists() or path.stat().st_size == 0:
+        return []
+    with open(path, newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        if tuple(reader.fieldnames or ()) != ABLATION_CSV_FIELDS:
+            raise ValueError(f"{path} is not an ablation results file (unexpected columns); use --fresh "
+                             "or another --out")
+        return list(reader)
+
+
+def _write_rows(path: Path, rows: Iterable[Dict[str, str]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=ABLATION_CSV_FIELDS)
+        w.writeheader()
+        w.writerows(rows)
+
+
+# -- running -------------------------------------------------------------------------
+
+@dataclass
+class AblationResult:
+    """What :func:`run_ablation` did; ``rows`` holds the whole CSV (earlier runs included)."""
+
+    cells: List[Cell]
+    rows: List[Dict[str, str]]
+    ran: int = 0  # questions evaluated in this call
+    skipped: int = 0  # questions already in the CSV
+    tokens_estimated: bool = False
+    n_items: int = 0
+    errors: List[str] = field(default_factory=list)
+    item_keys: Set[Tuple[str, str]] = field(default_factory=set)  # (doc_id, id) the summary is restricted to
+
+
+def default_rerankers(rerank_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2") -> Callable[[str], RerankerSpec]:
+    """Reranker name -> spec; the cross-encoder is loaded once, on first use."""
+    cache: Dict[str, RerankerSpec] = {}
+
+    def get(name: str) -> RerankerSpec:
+        if name == "llm":
+            return LLMReranker  # built by run_eval on its metered backend
+        if name == "cross-encoder":
+            if name not in cache:
+                cache[name] = CrossEncoderReranker(model_name=rerank_model)
+            return cache[name]
+        return None
+
+    return get
+
+
+def run_ablation(
+    items: Sequence[EvalItem],
+    docs: Dict[str, str],
+    llm: LLM,
+    grid: AblationGrid,
+    out: str | Path,
+    *,
+    embedder: Any = None,
+    rerankers: Optional[Callable[[str], RerankerSpec]] = None,
+    fresh: bool = False,
+    rerank_depth: int = 20,
+    prices: Optional[Tuple[float, float]] = None,
+    max_errors: int = 5,
+    progress: Optional[Callable[[Cell, EvalRow], None]] = None,
+) -> AblationResult:
+    """Evaluate every cell of ``grid`` on ``items``, appending one CSV row per (cell, question) to ``out``.
+
+    Questions already in ``out`` (without an error) are skipped unless ``fresh``. Raises
+    :class:`~dolphinmind.agent.llm.LLMError` after more than ``max_errors`` backend failures across
+    the grid; every row finished before that is already on disk, so a rerun resumes.
+    """
+    cells = grid.cells()
+    if embedder is None and (need := sorted({c.system for c in cells if c.needs_embedder})):
+        raise ValueError(f"system(s) {', '.join(need)} need an embedder with this grid")
+    out = Path(out)
+    rows = [] if fresh else read_results(out)
+    kept = [r for r in rows if not r["error"]]
+    if fresh or len(kept) != len(rows) or not out.exists():
+        _write_rows(out, kept)  # start the file, or drop failed rows so they are retried
+    done = {_row_key(r) for r in kept}
+    get_reranker = rerankers or default_rerankers()
+    result = AblationResult(cells, kept, tokens_estimated=not reports_usage(llm), n_items=len(items),
+                            item_keys={(it.doc_id, it.id) for it in items})
+    store: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
+    errors = 0
+
+    with open(out, "a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=ABLATION_CSV_FIELDS)
+        for cell in cells:
+            todo = [it for it in items if (cell.key, it.doc_id, it.id) not in done]
+            result.skipped += len(items) - len(todo)
+            if not todo:
+                continue
+            cfg = cell.config(grid.overlap_ratio, prices=prices, rerank_depth=rerank_depth,
+                              max_errors=max_errors - errors)
+
+            def write(i: int, n: int, row: EvalRow, cell: Cell = cell) -> None:
+                nonlocal errors
+                record = {**row.to_dict(), **cell.params()}
+                writer.writerow({k: record[k] for k in ABLATION_CSV_FIELDS})
+                f.flush()  # on disk before the next question: an interruption loses nothing finished
+                result.rows.append({k: str(record[k]) for k in ABLATION_CSV_FIELDS})
+                result.ran += 1
+                if row.error:
+                    errors += 1
+                    result.errors.append(row.error)
+                if progress:
+                    progress(cell, row)
+
+            reranker = get_reranker(cell.rerank) if cell.rerank else None
+            run_eval(todo, docs, llm, [cell.runner_system], cfg, embedder, write, reranker, index_store=store)
+    return result
+
+
+# -- summary -------------------------------------------------------------------------
+
+SUMMARY_METRICS = ("exact", "fuzzy", "evidence_recall", "tool_calls", "total_tokens", "latency_s")
+_PCT = {"exact", "fuzzy", "evidence_recall"}
+
+
+def _floats(rows: Sequence[Dict[str, str]], metric: str) -> List[Optional[float]]:
+    out: List[Optional[float]] = []
+    for r in rows:
+        v = r.get(metric, "")
+        out.append(None if v == "" else float(v == "True") if v in ("True", "False") else float(v))
+    return out
+
+
+def format_ablation(result: AblationResult, *, n_boot: int = 2000, seed: Optional[int] = 0) -> str:
+    """Markdown: one row per cell (mean [95% bootstrap CI]); ``-`` marks an axis the system ignores.
+
+    Only the grid's cells and, when ``result.item_keys`` is set, only those questions are summarized,
+    so rows left in the CSV by a run with a different grid or question set don't leak in.
+    """
+    metrics = list(SUMMARY_METRICS)
+    if any(r.get("cost_usd") for r in result.rows):
+        metrics.append("cost_usd")
+    by_cell: Dict[Tuple[str, ...], List[Dict[str, str]]] = {}
+    for r in result.rows:
+        if result.item_keys and (r["doc_id"], r["id"]) not in result.item_keys:
+            continue
+        by_cell.setdefault(tuple(r[f] for f in PARAM_FIELDS), []).append(r)
+
+    lines = ["| " + " | ".join(PARAM_FIELDS) + " | n | " + " | ".join(metrics) + " |",
+             "|" + "---|" * (len(PARAM_FIELDS) + 1 + len(metrics))]
+    partial = 0
+    for cell in result.cells:
+        rows = by_cell.get(cell.key, [])
+        params = [v or "-" for v in cell.key]
+        if not rows:
+            lines.append("| " + " | ".join(params) + " | 0 | " + " | ".join("n/a" for _ in metrics) + " |")
+            partial += 1
+            continue
+        cells = []
+        for m in metrics:
+            est = bootstrap_ci(_floats(rows, m), n_boot=n_boot, seed=seed)
+            cells.append(est.fmt(5) if m == "cost_usd" else est.fmt(1 if m in _PCT else 2, pct=m in _PCT))
+        n = f"{len(rows)}" if len(rows) >= result.n_items else f"{len(rows)}*"
+        partial += len(rows) < result.n_items
+        lines.append("| " + " | ".join(params) + f" | {n} | " + " | ".join(cells) + " |")
+
+    notes = ["Cells are mean [95% bootstrap CI] over questions; overlap is "
+             "overlap_ratio x chunk_size; retrieve = single-pass retrieval with the given retriever."]
+    if partial:
+        notes.append(f"{partial} cell(s) marked * or n/a are incomplete; rerun with the same --out to resume.")
+    if result.tokens_estimated:
+        notes.append("Token counts are estimated (~4 chars/token); the backend reported no usage.")
+    if n_err := sum(1 for rows in by_cell.values() for r in rows if r["error"]):
+        notes.append(f"{n_err} backend error(s) counted as wrong answers.")
+    return "\n".join(lines + [""] + [f"_{n}_" for n in notes])
+
+
+# -- command line --------------------------------------------------------------------
+
+def _csv_list(text: str, cast: Callable[[str], Any] = str) -> List[Any]:
+    return [cast(x.strip()) for x in text.split(",") if x.strip()]
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="run_ablation.py",
+        description="Grid over chunk size, top-k, agent step budget, retriever and reranker. Appends one CSV row "
+                    "per (cell, question) and writes a markdown table with bootstrap CIs; resumable.",
+    )
+    p.add_argument("datasets", nargs="+", help="JSONL datasets; each item's document is <dir>/<doc_id>.txt")
+    p.add_argument("--doc", help="use this text file for every item instead of <dir>/<doc_id>.txt")
+    p.add_argument("--systems", default=",".join(DEFAULT_ABLATION_SYSTEMS),
+                   help=f"comma-separated subset of {','.join(ABLATION_SYSTEMS)} (default: "
+                        f"{','.join(DEFAULT_ABLATION_SYSTEMS)})")
+    p.add_argument("--chunk-sizes", default="128,256", help="words per chunk (default: 128,256)")
+    p.add_argument("--top-ks", default="3,5", help="retrieved chunks (default: 3,5)")
+    p.add_argument("--max-steps", default="6", help="agent tool-call budgets (default: 6)")
+    p.add_argument("--retrievers", default="bm25", help=f"subset of {','.join(SEARCH_RETRIEVERS)} (default: bm25)")
+    p.add_argument("--rerankers", default="none", help=f"subset of {','.join(RERANKERS)} (default: none)")
+    p.add_argument("--overlap-ratio", type=float, default=0.25, help="chunk overlap as a fraction (default: 0.25)")
+    p.add_argument("--rerank-depth", type=int, default=20, help="candidates read before reranking (default: 20)")
+    p.add_argument("--rerank-model", default="cross-encoder/ms-marco-MiniLM-L-6-v2",
+                   help="cross-encoder model for the cross-encoder reranker")
+    p.add_argument("--backend", choices=("openai", "hf"), default="openai",
+                   help="openai: any OpenAI-compatible endpoint, key from DOLPHIN_API_KEY; hf: local 4-bit Qwen")
+    p.add_argument("--model", help="model name (openai: DOLPHIN_MODEL or gpt-4o-mini)")
+    p.add_argument("--base-url", help="OpenAI-compatible base URL (default: DOLPHIN_BASE_URL or OpenAI)")
+    p.add_argument("--embedder", choices=("minilm", "hashing"), default="minilm",
+                   help="for semantic/hybrid retrieval and rag: minilm (downloads once) or hashing (offline)")
+    p.add_argument("--types", help="only these question types (comma-separated)")
+    p.add_argument("--limit", type=int, help="only the first N questions (after --types)")
+    p.add_argument("--prices", help="USD per 1M tokens as IN,OUT (e.g. 0.15,0.60) to report cost")
+    p.add_argument("--max-errors", type=int, default=5, help="abort after this many backend errors (default: 5)")
+    p.add_argument("--n-boot", type=int, default=2000, help="bootstrap resamples (default: 2000)")
+    p.add_argument("--seed", type=int, default=0, help="bootstrap seed (default: 0)")
+    p.add_argument("--out", default="results/ablation.csv",
+                   help="CSV path, resumed if it exists; the table goes next to it as .md (default: results/ablation.csv)")
+    p.add_argument("--fresh", action="store_true", help="discard rows already in --out and start over")
+    p.add_argument("--dry-run", action="store_true", help="list the cells and question count, run nothing")
+    p.add_argument("--quiet", action="store_true", help="no per-question progress on stderr")
+    return p
+
+
+def main(argv: Optional[List[str]] = None, *, llm: Optional[LLM] = None, embedder: Any = None,
+         rerankers: Optional[Callable[[str], RerankerSpec]] = None,
+         stdout: TextIO = sys.stdout, stderr: TextIO = sys.stderr) -> int:
+    """Run the ablation. ``llm``/``embedder``/``rerankers`` override the CLI choices (tests, notebooks).
+
+    Returns 0 on success, 1 on a backend failure (finished rows are kept), 2 on bad usage or input.
+    """
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        grid = AblationGrid(
+            chunk_sizes=_csv_list(args.chunk_sizes, int), top_ks=_csv_list(args.top_ks, int),
+            max_steps=_csv_list(args.max_steps, int), retrievers=_csv_list(args.retrievers),
+            rerankers=_csv_list(args.rerankers), systems=_csv_list(args.systems), overlap_ratio=args.overlap_ratio,
+        )
+        prices = _parse_prices(args.prices) if args.prices else None
+        EvalConfig(rerank_depth=args.rerank_depth)  # validate early
+        items, docs = load_datasets(args.datasets, args.doc)
+    except (OSError, ValueError) as e:
+        print(f"error: {e}", file=stderr)
+        return 2
+    if args.types:
+        wanted = {t.strip() for t in args.types.split(",")}
+        if bad := wanted - set(QUESTION_TYPES):
+            parser.error(f"unknown type(s): {', '.join(sorted(bad))}")
+        items = [it for it in items if it.type in wanted]
+    if args.limit is not None:
+        items = items[: max(args.limit, 0)]
+    if not items:
+        print("error: no questions to evaluate", file=stderr)
+        return 2
+    cells = grid.cells()
+    if args.dry_run:
+        for cell in cells:
+            print(" ".join(f"{k}={v or '-'}" for k, v in cell.params().items()), file=stdout)
+        print(f"{len(cells)} cells x {len(items)} questions = {len(cells) * len(items)} evaluations", file=stdout)
+        return 0
+    if problems := check_evidence(items, docs):
+        print(f"warning: {len(problems)} evidence problem(s), e.g. {problems[0]}", file=stderr)
+
+    owns_llm = llm is None
+    try:
+        llm = llm or _build_llm(args)
+        if embedder is None and any(c.needs_embedder for c in cells):
+            embedder = _build_embedder(args.embedder)
+    except (OSError, ValueError, ImportError) as e:
+        print(f"error: {e}", file=stderr)
+        return 2
+
+    total = len(cells) * len(items)
+    count = 0
+
+    def progress(cell: Cell, row: EvalRow) -> None:
+        nonlocal count
+        count += 1
+        s = row.score
+        mark = "ERR" if row.error else ("ok " if s.fuzzy else "-- ")
+        label = " ".join(v for v in cell.key if v)
+        print(f"[{count}] {mark} {label}: {s.id} {s.prediction[:50]!r}", file=stderr)
+
+    out = Path(args.out)
+    code = 0
+    try:
+        result = run_ablation(items, docs, llm, grid, out, embedder=embedder,
+                              rerankers=rerankers or default_rerankers(args.rerank_model), fresh=args.fresh,
+                              rerank_depth=args.rerank_depth, prices=prices, max_errors=args.max_errors,
+                              progress=None if args.quiet else progress)
+    except LLMError as e:
+        print(f"error: {e}\nfinished rows are in {out}; rerun the same command to resume", file=stderr)
+        code = 1
+        result = AblationResult(cells, read_results(out), tokens_estimated=not reports_usage(llm),
+                                n_items=len(items), item_keys={(it.doc_id, it.id) for it in items})
+    except (OSError, ValueError, ImportError) as e:
+        print(f"error: {e}", file=stderr)
+        return 2
+    finally:
+        close = getattr(llm, "close", None)
+        if owns_llm and callable(close):
+            close()
+
+    summary = format_ablation(result, n_boot=args.n_boot, seed=args.seed)
+    out.with_suffix(".md").write_text(summary + "\n", encoding="utf-8")
+    print(summary, file=stdout)
+    print(f"\n{result.ran} evaluated, {result.skipped} resumed of {total}; wrote {out} and "
+          f"{out.with_suffix('.md')}", file=stderr)
+    return code

@@ -1,5 +1,6 @@
-"""Evaluation harness for DolphinAgent: dataset schema, synthetic generator, metrics and system comparison."""
+"""Evaluation harness for DolphinAgent: dataset schema, synthetic generator, metrics, system comparison, ablations."""
 
+from .ablation import AblationGrid, format_ablation, run_ablation
 from .dataset import QUESTION_TYPES, UNANSWERABLE, EvalItem, check_evidence, load_jsonl, save_jsonl
 from .generator import SyntheticBenchmark, generate, plant_sentences
 from .metrics import (METRICS, Estimate, QuestionScore, bootstrap_ci, citation_precision, evidence_recall,
@@ -8,6 +9,9 @@ from .metrics import (METRICS, Estimate, QuestionScore, bootstrap_ci, citation_p
 from .runner import DEFAULT_SYSTEMS, SYSTEMS, EvalConfig, EvalRun, format_comparison, run_eval, write_csv
 
 __all__ = [
+    "AblationGrid",
+    "format_ablation",
+    "run_ablation",
     "QUESTION_TYPES",
     "UNANSWERABLE",
     "EvalItem",
