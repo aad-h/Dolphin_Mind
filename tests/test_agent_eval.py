@@ -496,3 +496,65 @@ def test_reranking_recovers_evidence_buried_under_keyword_distractors():
     reranked = run_eval([item], {"d": text}, ReaderLLM([item]), ["bm25"], cfg, reranker=_Oracle([item])).scores()[0]
     assert not plain.fuzzy and plain.evidence_recall == 0.0
     assert reranked.fuzzy and reranked.evidence_recall == 1.0
+
+
+# -- shared indexes and the agents' search retriever ---------------------------------------
+
+class _CountingEmbedder(HashingEmbedder):
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+
+    def encode(self, texts, **kw):
+        self.calls += 1
+        return super().encode(texts, **kw)
+
+
+def test_index_store_shares_retrievers_across_configs(bench):
+    store = {}
+    a = DocIndex(bench.text, CFG, HashingEmbedder(), store=store)
+    b = DocIndex(bench.text, EvalConfig(chunk_size=128, overlap=32, top_k=1, max_steps=2), a.embedder, store=store)
+    assert a.doc is b.doc and a.semantic is b.semantic and a.bm25 is b.bm25 and a.hybrid is b.hybrid
+    assert a.truncated != b.truncated  # truncation budget still follows each config
+    with pytest.raises(ValueError, match="different chunking"):
+        DocIndex(bench.text, EvalConfig(chunk_size=64, overlap=16), store=store)
+
+
+def test_run_eval_index_store_avoids_re_embedding(bench):
+    docs, emb, store = {"hay": bench.text}, _CountingEmbedder(), {}
+    items = bench.items[:3]
+    run_eval(items, docs, ReaderLLM(items), ["dolphinmind"], CFG, embedder=emb, index_store=store)
+    built = emb.calls  # chunk embedding + one call per query
+    run_eval(items, docs, ReaderLLM(items), ["dolphinmind"], EvalConfig(chunk_size=128, overlap=32, top_k=2),
+             embedder=emb, index_store=store)
+    assert emb.calls - built == len(items)  # only the queries; chunks were not embedded again
+    assert set(store) == {("hay", 128, 32)}
+
+
+def test_search_retriever_choice(bench):
+    docs, items = {"hay": bench.text}, bench.items[:4]
+    with pytest.raises(ValueError, match="search_retriever"):
+        EvalConfig(search_retriever="tfidf")
+    assert DocIndex(bench.text, CFG).search_retriever == "bm25"
+    assert DocIndex(bench.text, CFG, HashingEmbedder()).search_retriever == "semantic"
+    cfg = EvalConfig(chunk_size=128, overlap=32, top_k=4, search_retriever="hybrid")
+    idx = DocIndex(bench.text, cfg, HashingEmbedder())
+    assert idx.toolbox().retriever is idx.ranked("hybrid")
+    with pytest.raises(ValueError, match="react need an embedder"):
+        run_eval(items, docs, ReaderLLM(items), ["react"], cfg)
+    run = run_eval(items, docs, ReaderLLM(items), ["react"], cfg, embedder=HashingEmbedder())
+    assert run.search_retriever == "hybrid"
+    assert "search_doc ranked with hybrid" in format_comparison(run, n_boot=20)
+    plain = run_eval(items, docs, ReaderLLM(items), ["truncation"], cfg)
+    assert plain.search_retriever == "" and "search_doc" not in format_comparison(plain, n_boot=20)
+
+
+def test_cli_bm25_search_retriever_skips_embedder(dataset, bench, tmp_path, monkeypatch):
+    def boom(name):
+        raise AssertionError("embedder loaded")
+
+    monkeypatch.setattr("dolphinmind.eval.runner._build_embedder", boom)
+    code, out, err = _main([str(dataset), "--systems", "react", "--search-retriever", "bm25", "--limit", "3",
+                            "--quiet", "--n-boot", "20", "--out", str(tmp_path / "s.csv")], llm=ReaderLLM(bench.items))
+    assert code == 0, err
+    assert "search_doc ranked with bm25" in out

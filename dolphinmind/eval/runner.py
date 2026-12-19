@@ -24,6 +24,10 @@ With a reranker (``--rerank cross-encoder|llm``) every retrieval system (``rag``
 reranker's calls go through the same metered backend, so they count towards each
 question's tokens. ``truncation`` is unaffected.
 
+The agents' ``search_doc`` ranks with embeddings when an embedder is given and with BM25
+otherwise; ``EvalConfig.search_retriever`` (``--search-retriever``) picks ``semantic``,
+``bm25`` or ``hybrid`` explicitly.
+
 Token counts come from the backend's own usage counter when it has one
 (:class:`~dolphinmind.agent.OpenAICompatLLM`); otherwise they are estimated at
 ~4 characters per token and the summary says so. Questions whose backend call
@@ -59,6 +63,7 @@ _AGENTS = frozenset({"react", "multi"})
 _NEEDS_EMBEDDER = frozenset({"rag", "dolphinmind", "hybrid"})
 ERROR_ANSWER = "[error]"
 RERANKERS = ("none", "cross-encoder", "llm")
+SEARCH_RETRIEVERS = ("semantic", "bm25", "hybrid")  # what the agents' search_doc can rank with
 # a Reranker, or a factory given the run's metered backend (so LLM reranking calls are counted)
 RerankerSpec = Union[Reranker, Callable[[LLM], Reranker], None]
 
@@ -81,6 +86,7 @@ class EvalConfig:
     prices: Optional[Tuple[float, float]] = None  # USD per 1M (input, output) tokens
     max_errors: int = 5
     rerank_depth: int = 20  # candidates read from the base ranking when a reranker is set
+    search_retriever: Optional[str] = None  # agents' search_doc: None = semantic with an embedder, else bm25
 
     def __post_init__(self) -> None:
         if self.overlap >= self.chunk_size:
@@ -89,6 +95,8 @@ class EvalConfig:
             raise ValueError("chunk_size, top_k, max_steps and rerank_depth must be >= 1")
         if self.context_words is not None and self.context_words < 1:
             raise ValueError("context_words must be >= 1")
+        if self.search_retriever is not None and self.search_retriever not in SEARCH_RETRIEVERS:
+            raise ValueError(f"search_retriever must be one of {', '.join(SEARCH_RETRIEVERS)}")
 
     @property
     def budget_words(self) -> int:
@@ -133,19 +141,31 @@ class DocIndex:
 
     The ``semantic`` / ``naive`` / ``bm25`` / ``hybrid`` properties are the plain rankings;
     :meth:`ranked` is what the systems search, i.e. the same ranking behind ``reranker`` if one is set.
+
+    ``store`` lets several indexes over the same text, chunking and embedder share the expensive
+    parts (chunks and built retrievers) while differing in ``top_k``, step budget or reranker, as in
+    an ablation grid. The caller keys it, e.g. by ``(doc_id, chunk_size, overlap)``.
     """
 
-    def __init__(self, text: str, cfg: EvalConfig, embedder: Any = None, reranker: Optional[Reranker] = None):
+    def __init__(self, text: str, cfg: EvalConfig, embedder: Any = None, reranker: Optional[Reranker] = None,
+                 store: Optional[Dict[str, Any]] = None):
         self.text, self.cfg, self.embedder, self.reranker = text, cfg, embedder, reranker
         self._ranked: Dict[str, Retriever] = {}
-        self.doc = Document(text, cfg.chunk_size, cfg.overlap)
-        self.naive_chunks = fixed_chunks(text, cfg.chunk_size) or [text]
-        self._semantic: Optional[SemanticRetriever] = None
-        self._naive: Optional[SemanticRetriever] = None
-        self._bm25: Optional[BM25Retriever] = None
-        self._hybrid: Optional[HybridRetriever] = None
+        self._store: Dict[str, Any] = {} if store is None else store
+        if "doc" not in self._store:
+            self._store["doc"] = Document(text, cfg.chunk_size, cfg.overlap)
+            self._store["naive_chunks"] = fixed_chunks(text, cfg.chunk_size) or [text]
+        self.doc: Document = self._store["doc"]
+        self.naive_chunks: List[str] = self._store["naive_chunks"]
+        if (self.doc.chunk_size, self.doc.overlap) != (cfg.chunk_size, cfg.overlap):
+            raise ValueError("store was built with a different chunking")
         self._toolbox: Optional[Toolbox] = None
         self._truncated: Optional[str] = None
+
+    def _shared(self, key: str, build: Callable[[], Any]) -> Any:
+        if key not in self._store:
+            self._store[key] = build()
+        return self._store[key]
 
     def _need_embedder(self) -> Any:
         if self.embedder is None:
@@ -160,28 +180,27 @@ class DocIndex:
 
     @property
     def semantic(self) -> SemanticRetriever:
-        if self._semantic is None:
-            self._semantic = SemanticRetriever(embedding_model=self._need_embedder()).build(self.doc.chunks)
-        return self._semantic
+        return self._shared("semantic", lambda: SemanticRetriever(
+            embedding_model=self._need_embedder()).build(self.doc.chunks))
 
     @property
     def naive(self) -> SemanticRetriever:
-        if self._naive is None:
-            self._naive = SemanticRetriever(embedding_model=self._need_embedder()).build(self.naive_chunks)
-        return self._naive
+        return self._shared("naive", lambda: SemanticRetriever(
+            embedding_model=self._need_embedder()).build(self.naive_chunks))
 
     @property
     def bm25(self) -> BM25Retriever:
-        if self._bm25 is None:
-            self._bm25 = BM25Retriever().build(self.doc.chunks)
-        return self._bm25
+        return self._shared("bm25", lambda: BM25Retriever().build(self.doc.chunks))
 
     @property
     def hybrid(self) -> HybridRetriever:
         """Semantic + BM25 over the same chunks, sharing the two single-retriever indexes."""
-        if self._hybrid is None:
-            self._hybrid = HybridRetriever([self.semantic, self.bm25]).build(self.doc.chunks)
-        return self._hybrid
+        return self._shared("hybrid", lambda: HybridRetriever([self.semantic, self.bm25]).build(self.doc.chunks))
+
+    @property
+    def search_retriever(self) -> str:
+        """The ranking behind the agents' ``search_doc``."""
+        return self.cfg.search_retriever or ("semantic" if self.embedder is not None else "bm25")
 
     def ranked(self, name: str) -> Retriever:
         """The retriever named ``semantic``, ``naive``, ``bm25`` or ``hybrid``, reranked when a reranker is set."""
@@ -190,9 +209,9 @@ class DocIndex:
         return self._ranked[name]
 
     def toolbox(self) -> Toolbox:
-        """The agent's toolbox, reset for a new question (``search_doc`` uses BM25 without an embedder)."""
+        """The agent's toolbox, reset for a new question (``search_doc`` ranks with :attr:`search_retriever`)."""
         if self._toolbox is None:
-            self._toolbox = Toolbox(self.doc, self.ranked("semantic" if self.embedder is not None else "bm25"))
+            self._toolbox = Toolbox(self.doc, self.ranked(self.search_retriever))
         self._toolbox.reset()
         return self._toolbox
 
@@ -284,6 +303,7 @@ class EvalRun:
     tokens_estimated: bool = False
     rerank: str = ""  # reranker name, empty when retrieval was not reranked
     rerank_depth: int = 0
+    search_retriever: str = ""  # set when the agents' search_doc retriever was chosen explicitly
 
     def scores(self, system: Optional[str] = None) -> List[QuestionScore]:
         return [r.score for r in self.rows if system is None or r.score.system == system]
@@ -292,6 +312,14 @@ class EvalRun:
     def systems(self) -> List[str]:
         present = {r.score.system for r in self.rows}
         return [s for s in SYSTEMS if s in present]
+
+
+def _needs_embedder(systems: Sequence[str], cfg: EvalConfig) -> set:
+    """The systems among ``systems`` that cannot run without an embedder under ``cfg``."""
+    need = set(_NEEDS_EMBEDDER.intersection(systems))
+    if cfg.search_retriever in ("semantic", "hybrid"):
+        need |= _AGENTS.intersection(systems)
+    return need
 
 
 def run_eval(
@@ -303,11 +331,14 @@ def run_eval(
     embedder: Any = None,
     progress: Optional[Callable[[int, int, EvalRow], None]] = None,
     reranker: RerankerSpec = None,
+    index_store: Optional[Dict[Tuple[str, int, int], Dict[str, Any]]] = None,
 ) -> EvalRun:
     """Run every system on every item; ``docs`` maps ``doc_id`` to document text.
 
     ``reranker`` reranks every retrieval system's candidates (see the module docstring); pass a
     factory taking the metered backend, e.g. ``LLMReranker``, to have its calls counted per question.
+    ``index_store`` (an empty dict to start) keeps chunks and built retrievers keyed by
+    ``(doc_id, chunk_size, overlap)`` so repeated calls with the same embedder don't re-embed.
 
     Raises ``ValueError`` for unknown systems, missing documents or a missing
     embedder, and :class:`~dolphinmind.agent.llm.LLMError` once more than
@@ -316,7 +347,7 @@ def run_eval(
     cfg = cfg or EvalConfig()
     if bad := [s for s in systems if s not in _RUNNERS]:
         raise ValueError(f"unknown system(s): {', '.join(bad)}; choose from {', '.join(SYSTEMS)}")
-    if embedder is None and (need := _NEEDS_EMBEDDER.intersection(systems)):
+    if embedder is None and (need := _needs_embedder(systems, cfg)):
         raise ValueError(f"system(s) {', '.join(sorted(need))} need an embedder")
     if missing := sorted({it.doc_id for it in items} - set(docs)):
         raise ValueError(f"no document text for doc_id(s): {', '.join(map(repr, missing))}")
@@ -332,7 +363,9 @@ def run_eval(
     for item in items:
         idx = indexes.get(item.doc_id)
         if idx is None:
-            idx = indexes[item.doc_id] = DocIndex(docs[item.doc_id], cfg, embedder, reranker)
+            store = None if index_store is None else \
+                index_store.setdefault((item.doc_id, cfg.chunk_size, cfg.overlap), {})
+            idx = indexes[item.doc_id] = DocIndex(docs[item.doc_id], cfg, embedder, reranker, store)
         for system in systems:
             (p0, c0), t0 = metered.snapshot(), time.perf_counter()
             error = ""
@@ -355,7 +388,8 @@ def run_eval(
                 progress(len(rows), total, rows[-1])
     name = getattr(reranker, "name", "rerank") if reranker is not None else ""
     return EvalRun(rows, tokens_estimated=metered.estimated, rerank=name,
-                   rerank_depth=cfg.rerank_depth if reranker is not None else 0)
+                   rerank_depth=cfg.rerank_depth if reranker is not None else 0,
+                   search_retriever=(cfg.search_retriever or "") if _AGENTS.intersection(systems) else "")
 
 
 # -- reporting -----------------------------------------------------------------------
@@ -404,6 +438,8 @@ def format_comparison(run: EvalRun, *, n_boot: int = 2000, seed: Optional[int] =
                 cell(summ[t]["fuzzy"], "fuzzy") if t in summ else "n/a" for t in types) + " |")
 
     notes = ["Cells are mean [95% bootstrap CI]; evidence_recall is retrieval recall for single-pass systems."]
+    if run.search_retriever:
+        notes.append(f"Agents' search_doc ranked with {run.search_retriever}.")
     if run.rerank:
         notes.append(f"Retrieval reranked by {run.rerank} from the top {run.rerank_depth} candidates "
                      "(truncation unaffected).")
@@ -445,6 +481,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="candidates read from the base ranking before reranking (default: 20)")
     p.add_argument("--rerank-model", default="cross-encoder/ms-marco-MiniLM-L-6-v2",
                    help="cross-encoder model for --rerank cross-encoder")
+    p.add_argument("--search-retriever", choices=SEARCH_RETRIEVERS,
+                   help="ranking behind the agents' search_doc (default: semantic, or bm25 with no embedder needed "
+                        "when no other system needs one)")
     p.add_argument("--max-steps", type=int, default=6, help="agent tool-call budget (default: 6)")
     p.add_argument("--prices", help="USD per 1M tokens as IN,OUT (e.g. 0.15,0.60) to report cost")
     p.add_argument("--max-errors", type=int, default=5, help="abort after this many backend errors (default: 5)")
@@ -525,7 +564,8 @@ def main(argv: Optional[List[str]] = None, *, llm: Optional[LLM] = None, embedde
         parser.error(f"--systems must be a subset of {','.join(SYSTEMS)}")
     try:
         cfg = EvalConfig(args.chunk_size, args.overlap, args.top_k, args.context_words, args.max_steps,
-                         _parse_prices(args.prices) if args.prices else None, args.max_errors, args.rerank_depth)
+                         _parse_prices(args.prices) if args.prices else None, args.max_errors, args.rerank_depth,
+                         args.search_retriever)
         items, docs = load_datasets(args.datasets, args.doc)
     except (OSError, ValueError) as e:
         print(f"error: {e}", file=stderr)
@@ -546,7 +586,8 @@ def main(argv: Optional[List[str]] = None, *, llm: Optional[LLM] = None, embedde
     owns_llm = llm is None
     try:
         llm = llm or _build_llm(args)
-        if embedder is None and (_NEEDS_EMBEDDER.intersection(systems) or _AGENTS.intersection(systems)):
+        agents_need = _AGENTS.intersection(systems) and cfg.search_retriever in (None, "semantic", "hybrid")
+        if embedder is None and (_NEEDS_EMBEDDER.intersection(systems) or agents_need):
             embedder = _build_embedder(args.embedder)
         if reranker is None and set(systems) - {"truncation"}:
             reranker = _build_reranker(args)

@@ -367,7 +367,8 @@ writes) or `--doc book.txt`. Useful flags: `--systems dolphinmind,bm25,hybrid`,
 `--embedder hashing` (offline bag-of-words instead of MiniLM),
 `--rerank cross-encoder|llm` with `--rerank-depth 20` (every retrieval system, including the
 agents' `search_doc`, reads 20 candidates and keeps the top-k the reranker prefers; LLM
-judge calls count towards each question's tokens). For the single-pass
+judge calls count towards each question's tokens), `--search-retriever semantic|bm25|hybrid`
+(the ranking behind the agents' `search_doc`; `bm25` needs no embedder). For the single-pass
 systems `evidence_recall` is retrieval recall (did the evidence reach the model?).
 Tokens come from the API's reported usage, or are estimated at ~4 chars/token
 (flagged in the summary) for local models; backend errors count as wrong answers.
