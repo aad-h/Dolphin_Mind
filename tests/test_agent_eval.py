@@ -19,7 +19,7 @@ from dolphinmind.agent.multi import PLANNER_PROMPT, VERIFIER_PROMPT  # noqa: E40
 from dolphinmind.agent.tools import Document, Toolbox  # noqa: E402
 from dolphinmind.eval import EvalConfig, EvalItem, generate, run_eval, save_jsonl, write_csv  # noqa: E402
 from dolphinmind.eval.runner import (ANSWER_SYSTEM, CSV_FIELDS, DocIndex, MeteredLLM,  # noqa: E402
-                                     estimate_tokens, format_comparison, load_datasets, main)
+                                     estimate_tokens, format_comparison, load_datasets, main, paired_values)
 from dolphinmind.evaluation import make_haystack  # noqa: E402
 from dolphinmind.rerank import RERANK_SYSTEM, LLMReranker  # noqa: E402
 from dolphinmind.retrieval import HashingEmbedder, SemanticRetriever, fixed_chunks  # noqa: E402
@@ -558,3 +558,48 @@ def test_cli_bm25_search_retriever_skips_embedder(dataset, bench, tmp_path, monk
                             "--quiet", "--n-boot", "20", "--out", str(tmp_path / "s.csv")], llm=ReaderLLM(bench.items))
     assert code == 0, err
     assert "search_doc ranked with bm25" in out
+
+
+# -- paired significance ---------------------------------------------------------------------
+
+def test_comparison_includes_paired_significance(bench):
+    run = run_eval(bench.items, {"hay": bench.text}, ReaderLLM(bench.items),
+                   cfg=EvalConfig(chunk_size=128, overlap=32, top_k=4), embedder=HashingEmbedder())
+    values = paired_values(run, "fuzzy")
+    assert list(values) == run.systems and len(values["react"]) == len(bench.items)
+    assert all(key[0] == "hay" for key in values["rag"])
+
+    md = format_comparison(run, n_boot=100)
+    assert "Paired significance on fuzzy (%), same questions:" in md
+    assert "| a | b | n | a | b | a - b [95% CI] |" in md and "McNemar" in md
+    sig_rows = [ln for ln in md.splitlines() if ln.startswith("| truncation | rag |")
+                or ln.startswith("| dolphinmind | react |")]
+    assert len(sig_rows) == 2 and f"| {len(bench.items)} |" in sig_rows[0]
+    assert md.count("| react |") >= 2  # results table + significance rows
+
+    vs = format_comparison(run, n_boot=100, baseline="truncation", sig_metric="total_tokens")
+    assert "Paired significance on total_tokens against truncation" in vs
+    assert "| rag | truncation |" in vs and "| react | truncation |" in vs and "| rag | react |" not in vs
+    assert "paired bootstrap of the per-question difference" in vs
+    with pytest.raises(ValueError, match="unknown metric"):
+        format_comparison(run, n_boot=10, sig_metric="vibes")
+
+
+def test_single_system_has_no_significance_section(bench):
+    run = run_eval(bench.items[:4], {"hay": bench.text}, ReaderLLM(bench.items), ["truncation"])
+    md = format_comparison(run, n_boot=20)
+    assert "Paired significance" not in md and "McNemar" not in md
+
+
+def test_cli_baseline_and_sig_metric(dataset, bench, tmp_path):
+    out_csv = tmp_path / "sig.csv"
+    code, out, err = _main([str(dataset), "--systems", "truncation,bm25,react", "--search-retriever", "bm25",
+                            "--baseline", "truncation", "--sig-metric", "exact", "--quiet", "--n-boot", "50",
+                            "--out", str(out_csv)], llm=ReaderLLM(bench.items))
+    assert code == 0, err
+    assert "Paired significance on exact (%) against truncation" in out
+    assert "| bm25 | truncation |" in out and "| react | truncation |" in out
+    assert "against truncation" in out_csv.with_suffix(".md").read_text()
+    with pytest.raises(SystemExit) as e:
+        _main([str(dataset), "--systems", "rag,react", "--baseline", "truncation"])
+    assert e.value.code == 2

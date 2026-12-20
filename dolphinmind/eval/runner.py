@@ -54,7 +54,8 @@ from ..rerank import CrossEncoderReranker, LLMReranker, Reranker, rerank
 from ..retrieval import (BM25Retriever, HashingEmbedder, HybridRetriever, Retriever, SemanticRetriever,
                          fixed_chunks)
 from .dataset import QUESTION_TYPES, UNANSWERABLE, EvalItem, check_evidence, load_jsonl
-from .metrics import QuestionScore, score_question, summarize
+from .metrics import METRICS, QuestionScore, score_question, summarize
+from .significance import compare_systems, format_significance
 
 SYSTEMS = ("truncation", "rag", "dolphinmind", "bm25", "hybrid", "react", "multi")
 # opt-in: the retrieval variants, and "multi", which costs several LLM calls per question
@@ -412,8 +413,19 @@ def write_csv(run: EvalRun, path: str | Path) -> None:
 _PCT = {"exact", "fuzzy", "f1", "evidence_recall", "citation_precision"}
 
 
-def format_comparison(run: EvalRun, *, n_boot: int = 2000, seed: Optional[int] = 0) -> str:
-    """Markdown: overall metrics per system, then fuzzy accuracy per question type (95% bootstrap CIs)."""
+def paired_values(run: EvalRun, metric: str) -> Dict[str, Dict[Tuple[str, str], Optional[float]]]:
+    """system -> {(doc_id, question id): metric value}, systems in :data:`SYSTEMS` order."""
+    out: Dict[str, Dict[Tuple[str, str], Optional[float]]] = {s: {} for s in run.systems}
+    for r in run.rows:
+        v = getattr(r.score, metric)
+        out[r.score.system][(r.doc_id, r.score.id)] = None if v is None else float(v)
+    return out
+
+
+def format_comparison(run: EvalRun, *, n_boot: int = 2000, seed: Optional[int] = 0, sig_metric: str = "fuzzy",
+                      baseline: Optional[str] = None) -> str:
+    """Markdown: overall metrics per system, fuzzy accuracy per question type (95% bootstrap CIs), then
+    paired significance tests on ``sig_metric`` between systems (all pairs, or each vs ``baseline``)."""
     metrics = ["exact", "fuzzy", "evidence_recall", "tool_calls", "total_tokens", "latency_s"]
     if any(s.cost_usd is not None for s in run.scores()):
         metrics.append("cost_usd")
@@ -437,7 +449,20 @@ def format_comparison(run: EvalRun, *, n_boot: int = 2000, seed: Optional[int] =
             lines.append(f"| {system} | " + " | ".join(
                 cell(summ[t]["fuzzy"], "fuzzy") if t in summ else "n/a" for t in types) + " |")
 
+    if len(run.systems) > 1:
+        if sig_metric not in METRICS:
+            raise ValueError(f"unknown metric {sig_metric!r}; choose from {', '.join(METRICS)}")
+        comps = compare_systems(paired_values(run, sig_metric), sig_metric, baseline=baseline, n_boot=n_boot,
+                                seed=seed)
+        what = f"{sig_metric} (%)" if sig_metric in _PCT else sig_metric
+        vs = f" against {baseline}" if baseline else ""
+        lines += ["", f"Paired significance on {what}{vs}, same questions:", "", format_significance(comps)]
+
     notes = ["Cells are mean [95% bootstrap CI]; evidence_recall is retrieval recall for single-pass systems."]
+    if len(run.systems) > 1:
+        test = "exact McNemar test on the questions only one system got right" \
+            if sig_metric in ("exact", "fuzzy") else "paired bootstrap of the per-question difference"
+        notes.append(f"Significance: {test}; p (Holm) corrects for the number of comparisons.")
     if run.search_retriever:
         notes.append(f"Agents' search_doc ranked with {run.search_retriever}.")
     if run.rerank:
@@ -487,6 +512,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-steps", type=int, default=6, help="agent tool-call budget (default: 6)")
     p.add_argument("--prices", help="USD per 1M tokens as IN,OUT (e.g. 0.15,0.60) to report cost")
     p.add_argument("--max-errors", type=int, default=5, help="abort after this many backend errors (default: 5)")
+    p.add_argument("--baseline", help="compare every other system against this one in the significance table "
+                                      "(default: all pairs)")
+    p.add_argument("--sig-metric", choices=METRICS, default="fuzzy",
+                   help="metric for the paired significance tests (default: fuzzy)")
     p.add_argument("--n-boot", type=int, default=2000, help="bootstrap resamples (default: 2000)")
     p.add_argument("--seed", type=int, default=0, help="bootstrap seed (default: 0)")
     p.add_argument("--out", default="results/agent_eval.csv",
@@ -562,6 +591,8 @@ def main(argv: Optional[List[str]] = None, *, llm: Optional[LLM] = None, embedde
     systems = [s.strip() for s in args.systems.split(",") if s.strip()]
     if not systems or (bad := [s for s in systems if s not in SYSTEMS]):
         parser.error(f"--systems must be a subset of {','.join(SYSTEMS)}")
+    if args.baseline and args.baseline not in systems:
+        parser.error(f"--baseline {args.baseline} is not one of --systems ({','.join(systems)})")
     try:
         cfg = EvalConfig(args.chunk_size, args.overlap, args.top_k, args.context_words, args.max_steps,
                          _parse_prices(args.prices) if args.prices else None, args.max_errors, args.rerank_depth,
@@ -612,7 +643,8 @@ def main(argv: Optional[List[str]] = None, *, llm: Optional[LLM] = None, embedde
 
     out = Path(args.out)
     write_csv(run, out)
-    summary = format_comparison(run, n_boot=args.n_boot, seed=args.seed)
+    summary = format_comparison(run, n_boot=args.n_boot, seed=args.seed, sig_metric=args.sig_metric,
+                                baseline=args.baseline)
     out.with_suffix(".md").write_text(summary + "\n", encoding="utf-8")
     print(summary, file=stdout)
     print(f"\nwrote {out} and {out.with_suffix('.md')}", file=stderr)

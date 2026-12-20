@@ -373,6 +373,16 @@ systems `evidence_recall` is retrieval recall (did the evidence reach the model?
 Tokens come from the API's reported usage, or are estimated at ~4 chars/token
 (flagged in the summary) for local models; backend errors count as wrong answers.
 
+The summary ends with **paired significance tests** between the systems, since they answer
+the same questions: overlapping CIs can hide a reliable per-question difference. For
+accuracy (`exact`/`fuzzy`) the primary test is the exact McNemar test on the questions only
+one system got right; every metric also gets a paired-bootstrap CI for the mean difference
+`a - b` with its p-value. p-values are Holm-corrected for the number of comparisons.
+`--baseline truncation` compares each system with one baseline instead of all pairs, and
+`--sig-metric evidence_recall` (or `total_tokens`, `latency_s`, ...) tests another metric.
+The same functions (`compare_systems`, `mcnemar_exact`, `paired_bootstrap` in
+`dolphinmind.eval`) work on any per-question results.
+
 ### Ablations
 
 `run_ablation.py` crosses chunk size, top-k, agent step budget, retriever and reranker with a
@@ -408,7 +418,7 @@ dolphinmind/
                    # tracing (in-memory spans + OpenTelemetry export), CLI
   server/          # FastAPI service: document + response caches, /ask, SSE /ask/stream, /traces
   eval/            # benchmark JSONL schema, synthetic question generator, metrics + bootstrap CIs,
-                   # system comparison runner, ablation grid
+                   # paired significance tests, system comparison runner, ablation grid
 run_benchmark.py   # reproduces the results table
 run_agent_eval.py  # truncation vs plain RAG vs DolphinMind vs ReAct agent -> CSV + summary
 run_ablation.py    # resumable grid over chunk size, top-k, steps, retriever, reranker -> CSV + table
