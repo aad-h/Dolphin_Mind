@@ -571,7 +571,7 @@ def test_comparison_includes_paired_significance(bench):
 
     md = format_comparison(run, n_boot=100)
     assert "Paired significance on fuzzy (%), same questions:" in md
-    assert "| a | b | n | a | b | a - b [95% CI] |" in md and "McNemar" in md
+    assert "| a | b | n | mean a | mean b | a - b [95% CI] |" in md and "McNemar" in md
     sig_rows = [ln for ln in md.splitlines() if ln.startswith("| truncation | rag |")
                 or ln.startswith("| dolphinmind | react |")]
     assert len(sig_rows) == 2 and f"| {len(bench.items)} |" in sig_rows[0]

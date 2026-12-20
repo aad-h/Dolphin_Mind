@@ -404,6 +404,15 @@ with the same chunking. Overlap is `--overlap-ratio` × chunk size (default 0.25
 written as each question finishes: after an interruption or a backend abort, rerunning the
 same command resumes where it stopped and retries failed questions (`--fresh` starts over).
 The markdown table has one row per cell with bootstrap 95% CIs; incomplete cells are marked.
+A second table tests every cell against the best one on the same questions (McNemar /
+paired bootstrap, Holm-corrected; `--sig-metric` picks the metric).
+
+Saved results can be re-tested without rerunning any model:
+
+```bash
+python run_significance.py results/agent_eval.csv --baseline truncation   # each system vs truncation
+python run_significance.py results/ablation.csv --metric evidence_recall  # each cell vs the best cell
+```
 
 ## Project structure
 
@@ -422,6 +431,7 @@ dolphinmind/
 run_benchmark.py   # reproduces the results table
 run_agent_eval.py  # truncation vs plain RAG vs DolphinMind vs ReAct agent -> CSV + summary
 run_ablation.py    # resumable grid over chunk size, top-k, steps, retriever, reranker -> CSV + table
+run_significance.py # paired McNemar / bootstrap tests from a saved eval or ablation CSV
 Dockerfile         # CPU-only image of the HTTP service (requirements-server.txt)
 tests/             # GPU-free unit tests (pytest)
 notebooks/

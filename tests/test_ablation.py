@@ -13,7 +13,8 @@ pytest.importorskip("faiss")
 from dolphinmind.agent import LLMError  # noqa: E402
 from dolphinmind.eval import generate, save_jsonl  # noqa: E402
 from dolphinmind.eval.ablation import (ABLATION_CSV_FIELDS, AblationGrid, AblationResult, Cell,  # noqa: E402
-                                       format_ablation, main, read_results, run_ablation)
+                                       best_cell, cell_label, format_ablation, main, read_results,
+                                       run_ablation)
 from dolphinmind.evaluation import make_haystack  # noqa: E402
 from dolphinmind.retrieval import HashingEmbedder  # noqa: E402
 from test_agent_eval import ReaderLLM, _Flaky  # noqa: E402
@@ -251,3 +252,68 @@ def test_script_help():
     res = subprocess.run([sys.executable, str(ROOT / "run_ablation.py"), "--help"],
                          capture_output=True, text=True, cwd=ROOT)
     assert res.returncode == 0 and "--chunk-sizes" in res.stdout and "--fresh" in res.stdout
+
+
+# -- paired significance against the best cell -------------------------------------------
+
+def test_cell_label_and_best_cell():
+    assert cell_label(("react", "128", "", "4", "bm25", "none")) == "react cs=128 steps=4 bm25"
+    assert cell_label(("retrieve", "64", "3", "", "hybrid", "llm")) == "retrieve cs=64 k=3 hybrid rerank=llm"
+    assert cell_label(("truncation", "64", "2", "", "", "")) == "truncation cs=64 k=2"
+    vals = {"a": {1: 1.0, 2: 0.0}, "b": {1: 1.0, 2: 1.0}, "c": {1: None}}
+    assert best_cell(vals, "fuzzy") == "b"
+    assert best_cell({"a": {1: 300.0}, "b": {1: 100.0}}, "total_tokens") == "b"  # fewer tokens is better
+    assert best_cell({"a": {1: None}}, "fuzzy") is None
+
+
+def test_format_ablation_tests_cells_against_the_best(bench, tmp_path):
+    res = run_ablation(bench.items, {"hay": bench.text}, ReaderLLM(bench.items), SMALL, tmp_path / "abl.csv")
+    md = format_ablation(res, n_boot=50)
+    head = next(ln for ln in md.splitlines() if ln.startswith("Paired significance"))
+    assert head.startswith("Paired significance on fuzzy (%) against the best cell (")
+    best = head.split("best cell (", 1)[1].split("), same", 1)[0]
+    sig_rows = [ln for ln in md.splitlines() if f"| {best} | 6 |" in ln]  # "| <cell> | <best> | n |"
+    assert len(sig_rows) == len(SMALL.cells()) - 1  # every other cell vs the best
+    tokens = format_ablation(res, n_boot=50, sig_metric="total_tokens")
+    assert "Paired significance on total_tokens against the best cell (" in tokens
+    with pytest.raises(ValueError, match="unknown metric"):
+        format_ablation(res, n_boot=10, sig_metric="vibes")
+
+    one = AblationGrid(chunk_sizes=(64,), top_ks=(2,), systems=("truncation",))
+    single = run_ablation(bench.items, {"hay": bench.text}, ReaderLLM(bench.items), one, tmp_path / "one.csv")
+    assert "Paired significance" not in format_ablation(single, n_boot=20)
+
+
+def test_significance_cli_on_saved_csvs(bench, tmp_path, dataset):
+    from dolphinmind.eval.runner import main as eval_main
+    from dolphinmind.eval.significance import main as sig_main
+
+    abl = tmp_path / "abl.csv"
+    run_ablation(bench.items, {"hay": bench.text}, ReaderLLM(bench.items), SMALL, abl)
+    out, err = io.StringIO(), io.StringIO()
+    assert sig_main([str(abl), "--n-boot", "100"], stdout=out, stderr=err) == 0, err.getvalue()
+    assert "cells):" in out.getvalue() and "against" in out.getvalue() and "McNemar" in out.getvalue()
+
+    ev = tmp_path / "eval.csv"
+    eval_main([str(dataset), "--systems", "truncation,bm25", "--quiet", "--n-boot", "20", "--out", str(ev)],
+              llm=ReaderLLM(bench.items), stdout=io.StringIO(), stderr=io.StringIO())
+    out = io.StringIO()
+    assert sig_main([str(ev), "--metric", "evidence_recall", "--n-boot", "100"], stdout=out) == 0
+    text = out.getvalue()
+    assert "on evidence_recall (2 systems)" in text and "| truncation | bm25 |" in text and "McNemar" not in text
+
+    for argv, msg in [([str(ev), "--baseline", "react"], "baseline"),
+                      ([str(tmp_path / "missing.csv")], "error"),
+                      ([str(ev), "--alpha", "2"], "--alpha")]:
+        err = io.StringIO()
+        assert sig_main(argv, stdout=io.StringIO(), stderr=err) == 2 and msg in err.getvalue()
+    lone = tmp_path / "lone.csv"
+    lone.write_text("system,doc_id,id,fuzzy\nrag,d,q1,True\n")
+    err = io.StringIO()
+    assert sig_main([str(lone)], stdout=io.StringIO(), stderr=err) == 2 and "at least two" in err.getvalue()
+
+
+def test_significance_script_help():
+    res = subprocess.run([sys.executable, str(ROOT / "run_significance.py"), "--help"],
+                         capture_output=True, text=True, cwd=ROOT)
+    assert res.returncode == 0 and "--baseline" in res.stdout and "--metric" in res.stdout

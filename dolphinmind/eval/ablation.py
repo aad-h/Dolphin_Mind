@@ -20,7 +20,8 @@ The agents pick ``k`` in each ``search_doc`` call themselves, so top-k does not 
 Chunk overlap is ``overlap_ratio * chunk_size``. Rows are appended to the CSV as each question
 finishes, so an interrupted or aborted run resumes where it stopped when started again with
 the same ``--out`` (questions whose backend call failed are retried); ``--fresh`` starts over.
-The markdown summary is rebuilt from the whole CSV: one row per cell with bootstrap 95% CIs.
+The markdown summary is rebuilt from the whole CSV: one row per cell with bootstrap 95% CIs,
+then paired significance tests of every cell against the best one on the same questions.
 """
 
 from __future__ import annotations
@@ -37,9 +38,10 @@ from ..agent.budget import reports_usage
 from ..agent.llm import LLM, LLMError
 from ..rerank import CrossEncoderReranker, LLMReranker
 from .dataset import QUESTION_TYPES, EvalItem, check_evidence
-from .metrics import bootstrap_ci
+from .metrics import METRICS, bootstrap_ci
 from .runner import (CSV_FIELDS, RERANKERS, SEARCH_RETRIEVERS, EvalConfig, EvalRow, RerankerSpec, _build_embedder,
                      _build_llm, _parse_prices, load_datasets, run_eval)
+from .significance import LOWER_IS_BETTER, compare_systems, format_significance, values_by_system
 
 ABLATION_SYSTEMS = ("truncation", "rag", "retrieve", "react", "multi")
 DEFAULT_ABLATION_SYSTEMS = ("retrieve", "react")
@@ -276,8 +278,48 @@ def _floats(rows: Sequence[Dict[str, str]], metric: str) -> List[Optional[float]
     return out
 
 
-def format_ablation(result: AblationResult, *, n_boot: int = 2000, seed: Optional[int] = 0) -> str:
+_ABBREV = {"chunk_size": "cs", "top_k": "k", "max_steps": "steps", "retriever": "", "rerank": "rerank"}
+
+
+def cell_label(params: Sequence[str]) -> str:
+    """Short name for a cell from its :data:`PARAM_FIELDS` values, e.g. ``react cs=128 steps=4 bm25``.
+
+    Axes the system ignores (empty) and ``rerank=none`` are left out.
+    """
+    system, *axes = params
+    parts = [system]
+    for name, value in zip(AXES, axes):
+        if not value or (name == "rerank" and value == "none"):
+            continue
+        parts.append(f"{_ABBREV[name]}={value}" if _ABBREV[name] else value)
+    return " ".join(parts)
+
+
+def cell_values(rows: Sequence[Dict[str, str]], metric: str) -> Dict[str, Dict[Tuple, Optional[float]]]:
+    """cell label -> {(doc_id, id): value} for ablation CSV rows."""
+    labelled = [{**r, "cell": cell_label([r[f] for f in PARAM_FIELDS])} for r in rows]
+    return values_by_system(labelled, metric, system_key="cell")
+
+
+def best_cell(values: Dict[str, Dict[Tuple, Optional[float]]], metric: str) -> Optional[str]:
+    """The cell with the best mean ``metric`` (lowest for cost metrics, highest otherwise)."""
+    means = {}
+    for label, per_q in values.items():
+        defined = [v for v in per_q.values() if v is not None]
+        if defined:
+            means[label] = sum(defined) / len(defined)
+    if not means:
+        return None
+    pick = min if metric in LOWER_IS_BETTER else max
+    return pick(means, key=lambda k: means[k])
+
+
+def format_ablation(result: AblationResult, *, n_boot: int = 2000, seed: Optional[int] = 0,
+                    sig_metric: str = "fuzzy") -> str:
     """Markdown: one row per cell (mean [95% bootstrap CI]); ``-`` marks an axis the system ignores.
+
+    With two or more evaluated cells, a second table tests every cell against the best one on
+    ``sig_metric`` (paired over the same questions, Holm-corrected).
 
     Only the grid's cells and, when ``result.item_keys`` is set, only those questions are summarized,
     so rows left in the CSV by a run with a different grid or question set don't leak in.
@@ -309,8 +351,22 @@ def format_ablation(result: AblationResult, *, n_boot: int = 2000, seed: Optiona
         partial += len(rows) < result.n_items
         lines.append("| " + " | ".join(params) + f" | {n} | " + " | ".join(cells) + " |")
 
+    if sig_metric not in METRICS:
+        raise ValueError(f"unknown metric {sig_metric!r}; choose from {', '.join(METRICS)}")
+    grid_rows = [r for c in result.cells for r in by_cell.get(c.key, [])]
+    values = cell_values(grid_rows, sig_metric)
+    best = best_cell(values, sig_metric) if len(values) > 1 else None
+    if best is not None:
+        comps = compare_systems(values, sig_metric, baseline=best, n_boot=n_boot, seed=seed)
+        what = f"{sig_metric} (%)" if sig_metric in _PCT else sig_metric
+        lines += ["", f"Paired significance on {what} against the best cell ({best}), same questions:", "",
+                  format_significance(comps)]
+
     notes = ["Cells are mean [95% bootstrap CI] over questions; overlap is "
              "overlap_ratio x chunk_size; retrieve = single-pass retrieval with the given retriever."]
+    if best is not None:
+        notes.append("Significance: exact McNemar test for exact/fuzzy, paired bootstrap otherwise; p (Holm) "
+                     "corrects for the number of cells compared. With few questions nothing may reach significance.")
     if partial:
         notes.append(f"{partial} cell(s) marked * or n/a are incomplete; rerun with the same --out to resume.")
     if result.tokens_estimated:
@@ -356,6 +412,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--limit", type=int, help="only the first N questions (after --types)")
     p.add_argument("--prices", help="USD per 1M tokens as IN,OUT (e.g. 0.15,0.60) to report cost")
     p.add_argument("--max-errors", type=int, default=5, help="abort after this many backend errors (default: 5)")
+    p.add_argument("--sig-metric", choices=METRICS, default="fuzzy",
+                   help="metric for the paired tests against the best cell (default: fuzzy)")
     p.add_argument("--n-boot", type=int, default=2000, help="bootstrap resamples (default: 2000)")
     p.add_argument("--seed", type=int, default=0, help="bootstrap seed (default: 0)")
     p.add_argument("--out", default="results/ablation.csv",
@@ -446,7 +504,7 @@ def main(argv: Optional[List[str]] = None, *, llm: Optional[LLM] = None, embedde
         if owns_llm and callable(close):
             close()
 
-    summary = format_ablation(result, n_boot=args.n_boot, seed=args.seed)
+    summary = format_ablation(result, n_boot=args.n_boot, seed=args.seed, sig_metric=args.sig_metric)
     out.with_suffix(".md").write_text(summary + "\n", encoding="utf-8")
     print(summary, file=stdout)
     print(f"\n{result.ran} evaluated, {result.skipped} resumed of {total}; wrote {out} and "

@@ -83,7 +83,7 @@ wiring, docs/tests for a real gap); no filler commits.
 - [x] 12. Keyword search without downloads: BM25-backed `search_doc` as the default in the CLI and HTTP service when `--semantic` is off, hybrid when it is on; tool description matches the retriever in use
 - [x] 13. Reranking: `Reranker` protocol, cross-encoder implementation (lazy import) and an LLM-scored one, retrieve-many-then-rerank wrapper, `--rerank` in the eval runner
 - [x] 14. Ablation runner (`run_ablation.py`): grid over chunk size, top-k, step budget, retriever and reranker; one CSV plus a markdown table with CIs; resumable after an interruption
-- [ ] 15. Paired significance tests between systems (paired bootstrap / McNemar on the same questions) in the eval summary
+- [x] 15. Paired significance tests between systems (paired bootstrap / McNemar on the same questions) in the eval summary
 - [ ] 16. Error analysis: classify each wrong answer (retrieval miss, evidence seen but wrong answer, wrong abstention, hallucinated citation, backend error) from the eval rows; breakdown table per system
 - [ ] 17. Charts from eval and ablation CSVs (accuracy vs tokens, accuracy by question type), with matplotlib as an optional dependency
 - [ ] 18. Harder synthetic questions: 3-hop chains, distractor facts about similar entities, count/aggregate over many mentions; difficulty recorded in metadata

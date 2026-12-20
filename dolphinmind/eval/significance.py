@@ -15,17 +15,29 @@ Two systems answering the same questions give *paired* observations, so the righ
 
 Questions missing from either system, or where the metric is undefined (``None``) for
 either, are dropped from that pair, so ``n`` can differ between comparisons.
+
+Saved results can be re-tested without rerunning anything::
+
+    python run_significance.py results/agent_eval.csv --baseline truncation
+    python run_significance.py results/ablation.csv --metric evidence_recall   # cells vs the best cell
 """
 
 from __future__ import annotations
 
+import argparse
+import csv
 import math
+import sys
 from dataclasses import dataclass
-from typing import Dict, Hashable, List, Mapping, Optional, Sequence, Tuple
+from pathlib import Path
+from typing import Dict, Hashable, List, Mapping, Optional, Sequence, TextIO, Tuple
 
 import numpy as np
 
+from .metrics import METRICS
+
 BINARY_METRICS = frozenset({"exact", "fuzzy"})
+LOWER_IS_BETTER = frozenset({"tool_calls", "total_tokens", "latency_s", "cost_usd"})
 _PCT = frozenset({"exact", "fuzzy", "f1", "evidence_recall", "citation_precision"})
 
 Values = Mapping[Hashable, Optional[float]]  # question key -> metric value
@@ -199,7 +211,7 @@ def format_significance(comps: Sequence[PairedComparison], *, alpha: float = 0.0
     pct = metric in _PCT
     k, digits = (100.0, 1) if pct else (1.0, 2)
     binary = metric in BINARY_METRICS
-    head = ["a", "b", "n", "a", "b", "a - b [95% CI]", "p (bootstrap)"]
+    head = ["a", "b", "n", "mean a", "mean b", "a - b [95% CI]", "p (bootstrap)"]
     if binary:
         head += ["only a / only b", "p (McNemar)"]
     head += ["p (Holm)", f"sig. at {alpha:g}"]
@@ -236,3 +248,59 @@ def values_by_system(rows: Sequence[Mapping[str, object]], metric: str, *, syste
             val = float(v)  # type: ignore[arg-type]
         out.setdefault(str(r[system_key]), {})[tuple(r[f] for f in key_fields)] = val
     return out
+
+
+# -- command line --------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="run_significance.py",
+        description="Paired significance tests from a saved run_agent_eval.py or run_ablation.py CSV: systems "
+                    "(or ablation cells) compared on the same questions, Holm-corrected.",
+    )
+    p.add_argument("csv", help="results CSV (system x question, or ablation cell x question)")
+    p.add_argument("--metric", choices=METRICS, default="fuzzy", help="metric to test (default: fuzzy)")
+    p.add_argument("--baseline", help="compare everything against this system / cell label "
+                                      "(default: all pairs for eval CSVs, the best cell for ablation CSVs)")
+    p.add_argument("--alpha", type=float, default=0.05, help="significance level for the last column (default: 0.05)")
+    p.add_argument("--n-boot", type=int, default=10000, help="bootstrap resamples (default: 10000)")
+    p.add_argument("--seed", type=int, default=0, help="bootstrap seed (default: 0)")
+    return p
+
+
+def main(argv: Optional[List[str]] = None, *, stdout: TextIO = sys.stdout, stderr: TextIO = sys.stderr) -> int:
+    """Print the significance table for a results CSV. Returns 0 on success, 2 on bad input."""
+    from .ablation import PARAM_FIELDS, best_cell, cell_values
+
+    args = build_parser().parse_args(argv)
+    if not 0 < args.alpha < 1:
+        print("error: --alpha must be in (0, 1)", file=stderr)
+        return 2
+    try:
+        with open(Path(args.csv), newline="", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            fields = set(reader.fieldnames or ())
+            rows = list(reader)
+    except OSError as e:
+        print(f"error: {e}", file=stderr)
+        return 2
+    if not {"system", "doc_id", "id", args.metric} <= fields:
+        print(f"error: {args.csv} needs system, doc_id, id and {args.metric} columns", file=stderr)
+        return 2
+    ablation = set(PARAM_FIELDS) <= fields
+    values = cell_values(rows, args.metric) if ablation else values_by_system(rows, args.metric)
+    if len(values) < 2:
+        print(f"error: need at least two {'cells' if ablation else 'systems'} to compare, found {len(values)}",
+              file=stderr)
+        return 2
+    baseline = args.baseline or (best_cell(values, args.metric) if ablation else None)
+    try:
+        comps = compare_systems(values, args.metric, baseline=baseline, n_boot=args.n_boot, seed=args.seed)
+    except ValueError as e:
+        print(f"error: {e}", file=stderr)
+        return 2
+    vs = f" against {baseline}" if baseline else ""
+    print(f"Paired significance on {args.metric}{vs} ({len(values)} {'cells' if ablation else 'systems'}):\n",
+          file=stdout)
+    print(format_significance(comps, alpha=args.alpha), file=stdout)
+    return 0
