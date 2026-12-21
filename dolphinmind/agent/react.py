@@ -152,10 +152,11 @@ class ReActAgent:
 
         # budget exhausted: force a final answer
         messages.append({"role": "user", "content": "Tool budget used up. Give your final answer JSON now."})
+        reply = self.llm.chat(messages)  # a backend failure propagates: it is not a "not found"
         try:
-            action = parse_action(self.llm.chat(messages))
-            answer = action.get("answer")
-            return AgentResult("not found" if answer is None else str(answer).strip(),
-                               self._seen_citations(action), steps, stopped="max_steps")
-        except (ValueError, RuntimeError):
+            action = parse_action(reply)
+        except ValueError:
             return AgentResult("not found", [], steps, stopped="max_steps")
+        answer = action.get("answer")
+        return AgentResult("not found" if answer is None else str(answer).strip(),
+                           self._seen_citations(action), steps, stopped="max_steps")

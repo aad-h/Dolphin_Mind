@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from dolphinmind.agent import Document, ReActAgent, ScriptedLLM, Toolbox, parse_action
+from dolphinmind.agent import Document, LLMError, ReActAgent, ScriptedLLM, Toolbox, parse_action
 from dolphinmind.evaluation import NEEDLES, insert_needle, make_haystack
 
 
@@ -57,6 +57,28 @@ def test_agent_stops_at_step_budget():
     llm = ScriptedLLM([act(tool="read_section", args={"chunk_id": 0})] * 3 + [act(answer="x", citations=[0])])
     res = ReActAgent(llm, Toolbox(doc), max_steps=3).run("q")
     assert res.stopped == "max_steps" and res.tool_calls == 3 and res.citations == [0]
+
+
+class _FailsAfter:
+    """Replays scripted replies, then fails like a backend that went down."""
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+
+    def chat(self, messages):
+        if not self.replies:
+            raise LLMError("HTTP 503")
+        return self.replies.pop(0)
+
+
+def test_backend_failure_on_forced_final_answer_is_not_an_abstention():
+    llm = _FailsAfter([act(tool="read_section", args={"chunk_id": 0})])
+    with pytest.raises(LLMError, match="503"):
+        ReActAgent(llm, Toolbox(_doc()), max_steps=1).run("q")
+    # an unparseable final reply still degrades to "not found"
+    llm = _FailsAfter([act(tool="read_section", args={"chunk_id": 0}), "no idea"])
+    res = ReActAgent(llm, Toolbox(_doc()), max_steps=1).run("q")
+    assert (res.answer, res.stopped) == ("not found", "max_steps")
 
 
 @pytest.mark.parametrize("bad", [

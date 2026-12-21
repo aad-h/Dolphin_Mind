@@ -259,6 +259,18 @@ def test_backend_errors_count_as_wrong_then_abort(bench):
         run_eval(items, {"hay": bench.text}, _Flaky(9), ["truncation"], EvalConfig(max_errors=1))
 
 
+def test_backend_error_at_the_step_limit_is_not_scored_as_a_correct_abstention(bench):
+    class DiesOnFinalAnswer:
+        def chat(self, messages):
+            if messages[-1]["content"].startswith("Tool budget used up"):
+                raise LLMError("HTTP 503")
+            return json.dumps({"tool": "grep", "args": {"pattern": "the"}})
+
+    item = next(it for it in bench.items if it.type == "unanswerable")
+    run = run_eval([item], {"hay": bench.text}, DiesOnFinalAnswer(), ["react"], EvalConfig(max_steps=1))
+    assert run.rows[0].error == "HTTP 503" and not run.rows[0].score.fuzzy
+
+
 def test_csv_and_markdown(bench, tmp_path):
     run = run_eval(bench.items, {"hay": bench.text}, ReaderLLM(bench.items),
                    cfg=EvalConfig(chunk_size=128, overlap=32, top_k=4, prices=(1.0, 2.0)),
