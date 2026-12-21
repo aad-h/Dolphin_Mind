@@ -21,6 +21,12 @@ Citations
   Both are ``None`` (excluded from averages) when undefined: no gold evidence, or
   no citations for precision.
 
+What the model was shown
+    * ``seen_recall``  fraction of gold evidence strings in the text the system put in
+      front of the model, cited or not: the retrieved context, or every chunk an agent's
+      tools returned. Separates "never found it" from "found it and got it wrong" (see
+      :mod:`~dolphinmind.eval.errors`); ``None`` without gold evidence or when not recorded.
+
 Cost
     tool calls, prompt/completion tokens, latency and optional USD cost per
     question; :func:`summarize` reports the mean of every metric with a
@@ -183,6 +189,9 @@ class QuestionScore:
     latency_s: float = 0.0
     cost_usd: Optional[float] = None
     system: str = ""
+    seen_recall: Optional[float] = None
+    dropped_citations: List[int] = field(default_factory=list)  # ids cited but never shown to the model
+    stopped: str = ""  # how an agent run ended (answered, max_steps, parse_errors, ...)
 
     @property
     def total_tokens(self) -> int:
@@ -213,8 +222,14 @@ def score_question(
     prices: Optional[Tuple[float, float]] = None,
     system: str = "",
     fuzzy_threshold: float = 0.8,
+    seen_chunks: Optional[Sequence[str]] = None,
+    dropped_citations: Sequence[int] = (),
+    stopped: str = "",
 ) -> QuestionScore:
-    """Score one prediction against its gold item. ``prices`` is (USD/1M input, USD/1M output)."""
+    """Score one prediction against its gold item. ``prices`` is (USD/1M input, USD/1M output).
+
+    ``seen_chunks`` is all the document text the model was shown (``None`` if unknown).
+    """
     return QuestionScore(
         id=item.id, type=item.type, gold=item.answer, prediction=prediction,
         exact=exact_match(prediction, item.answer),
@@ -226,6 +241,8 @@ def score_question(
         prompt_tokens=prompt_tokens, completion_tokens=completion_tokens, latency_s=latency_s,
         cost_usd=cost_usd(prompt_tokens, completion_tokens, *prices) if prices else None,
         system=system,
+        seen_recall=None if seen_chunks is None else evidence_recall(item.evidence, seen_chunks),
+        dropped_citations=list(dropped_citations), stopped=stopped,
     )
 
 
@@ -238,12 +255,14 @@ def score_agent_result(
     latency_s: Optional[float] = None,
     prices: Optional[Tuple[float, float]] = None,
     system: str = "react",
+    seen_chunks: Optional[Sequence[str]] = None,
 ) -> QuestionScore:
     """Score a :class:`~dolphinmind.agent.react.AgentResult`.
 
     ``chunks`` are the document chunks the citation ids index into; ``usage`` holds
     ``prompt_tokens``/``completion_tokens`` for this question (e.g. the delta of
-    ``OpenAICompatLLM.usage``); latency defaults to the sum of step times.
+    ``OpenAICompatLLM.usage``); latency defaults to the sum of step times. Pass
+    ``toolbox.shown()`` as ``seen_chunks`` to record what the agent read.
     """
     usage = usage or {}
     cited = [chunks[i] for i in result.citations if 0 <= i < len(chunks)]
@@ -254,7 +273,8 @@ def score_agent_result(
         tool_calls=result.tool_calls,
         prompt_tokens=int(usage.get("prompt_tokens", 0)),
         completion_tokens=int(usage.get("completion_tokens", 0)),
-        latency_s=latency_s, prices=prices, system=system,
+        latency_s=latency_s, prices=prices, system=system, seen_chunks=seen_chunks,
+        dropped_citations=result.dropped_citations, stopped=result.stopped,
     )
 
 

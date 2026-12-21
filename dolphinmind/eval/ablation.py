@@ -56,7 +56,8 @@ _VARIES: Dict[str, frozenset] = {
 }
 PARAM_FIELDS = ("system",) + AXES
 ABLATION_CSV_FIELDS = PARAM_FIELDS + tuple(f for f in CSV_FIELDS if f != "system")
-_RESULT_KEY = ("doc_id", "id")
+# columns added after the first release; result files without them can still be read and resumed
+_ADDED_FIELDS = frozenset({"seen_recall", "dropped_citations", "stopped"})
 
 
 @dataclass(frozen=True)
@@ -148,16 +149,27 @@ def _row_key(row: Dict[str, str]) -> Tuple[Tuple[str, ...], str, str]:
 
 
 def read_results(path: str | Path) -> List[Dict[str, str]]:
-    """Rows of an ablation CSV (``[]`` if it doesn't exist); raises ``ValueError`` on a foreign header."""
+    """Rows of an ablation CSV (``[]`` if it doesn't exist); raises ``ValueError`` on a foreign header.
+
+    Files written before the :data:`_ADDED_FIELDS` columns existed get them as empty strings.
+    """
     path = Path(path)
     if not path.exists() or path.stat().st_size == 0:
         return []
     with open(path, newline="", encoding="utf-8") as f:
         reader = csv.DictReader(f)
-        if tuple(reader.fieldnames or ()) != ABLATION_CSV_FIELDS:
+        fields = tuple(reader.fieldnames or ())
+        if fields != ABLATION_CSV_FIELDS and fields != tuple(f for f in ABLATION_CSV_FIELDS
+                                                             if f not in _ADDED_FIELDS):
             raise ValueError(f"{path} is not an ablation results file (unexpected columns); use --fresh "
                              "or another --out")
-        return list(reader)
+        return [{f: r.get(f, "") for f in ABLATION_CSV_FIELDS} for r in reader]
+
+
+def _outdated(path: Path) -> bool:
+    """Whether the file lacks the current header, so appending current rows would misalign columns."""
+    with open(path, newline="", encoding="utf-8") as f:
+        return tuple(next(csv.reader(f), ())) != ABLATION_CSV_FIELDS
 
 
 def _write_rows(path: Path, rows: Iterable[Dict[str, str]]) -> None:
@@ -227,8 +239,8 @@ def run_ablation(
     out = Path(out)
     rows = [] if fresh else read_results(out)
     kept = [r for r in rows if not r["error"]]
-    if fresh or len(kept) != len(rows) or not out.exists():
-        _write_rows(out, kept)  # start the file, or drop failed rows so they are retried
+    if fresh or len(kept) != len(rows) or not out.exists() or _outdated(out):
+        _write_rows(out, kept)  # start the file, upgrade its header, or drop failed rows so they are retried
     done = {_row_key(r) for r in kept}
     get_reranker = rerankers or default_rerankers()
     result = AblationResult(cells, kept, tokens_estimated=not reports_usage(llm), n_items=len(items),

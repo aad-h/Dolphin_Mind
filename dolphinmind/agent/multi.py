@@ -164,6 +164,7 @@ class Finding:
     reason: str = ""
     attempts: int = 1
     flagged: bool = False  # verification failed on every attempt; answer replaced by "not found"
+    dropped_citations: List[int] = field(default_factory=list)  # last attempt: ids cited but never shown
 
     @property
     def found(self) -> bool:
@@ -190,6 +191,11 @@ class MultiAgentResult:
     @property
     def total_tokens(self) -> int:
         return self.prompt_tokens + self.completion_tokens
+
+    @property
+    def dropped_citations(self) -> List[int]:
+        """Chunk ids the workers cited in their final attempts without having been shown them."""
+        return list(dict.fromkeys(c for f in self.findings for c in f.dropped_citations))
 
     @property
     def tool_calls(self) -> int:
@@ -325,14 +331,15 @@ class MultiAgent:
                               None, {}, "", time.time() - t0))
             if verdict.supported:
                 cites = [] if _is_not_found(res.answer) else list(res.citations)
-                return Finding(sub_q, res.answer, cites, True, verdict.reason, attempt)
+                return Finding(sub_q, res.answer, cites, True, verdict.reason, attempt,
+                               dropped_citations=list(res.dropped_citations))
             last = (res.answer, verdict.reason)
             feedback = (f"A previous attempt answered {res.answer!r} but the verifier rejected it: "
                         f"{verdict.reason}. Search again and cite the chunks that state the answer, "
                         f'or answer "{NOT_FOUND}".')
         assert last is not None
         return Finding(sub_q, NOT_FOUND, [], False, f"rejected {last[0]!r}: {last[1]}",
-                       self.max_retries + 1, flagged=True)
+                       self.max_retries + 1, flagged=True, dropped_citations=list(res.dropped_citations))
 
     def synthesize(self, question: str, findings: Sequence[Finding]) -> tuple[str, List[int], bool]:
         """Final ``(answer, citations, ok)``; citations limited to chunks backing verified findings."""

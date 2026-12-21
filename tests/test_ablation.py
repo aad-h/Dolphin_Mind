@@ -147,6 +147,26 @@ def test_abort_keeps_finished_rows_and_counts_errors_across_cells(bench, tmp_pat
     assert "2 cell(s) marked * or n/a are incomplete" in md
 
 
+def test_resumes_a_file_written_before_the_diagnostic_columns(bench, tmp_path):
+    out, docs = tmp_path / "abl.csv", {"hay": bench.text}
+    grid = AblationGrid(chunk_sizes=(64,), top_ks=(2,), systems=("truncation",))
+    run_ablation(bench.items[:4], docs, ReaderLLM(bench.items), grid, out)
+    old = [f for f in ABLATION_CSV_FIELDS if f not in ("seen_recall", "dropped_citations", "stopped")]
+    rows = read_results(out)
+    with open(out, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=old, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(rows)
+
+    assert read_results(out)[0]["seen_recall"] == ""
+    res = run_ablation(bench.items, docs, ReaderLLM(bench.items), grid, out)
+    assert (res.skipped, res.ran) == (4, len(bench.items) - 4)
+    with open(out, newline="") as f:
+        rows = list(csv.DictReader(f))
+    assert tuple(rows[0]) == ABLATION_CSV_FIELDS and len(rows) == len(bench.items)
+    assert all(None not in r and None not in r.values() for r in rows)  # no misaligned columns
+
+
 def test_foreign_csv_and_missing_embedder(bench, tmp_path):
     out = tmp_path / "other.csv"
     out.write_text("system,id\nx,1\n")

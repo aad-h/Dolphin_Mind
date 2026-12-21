@@ -34,7 +34,7 @@ def test_agent_greps_then_answers_with_valid_citation():
     ])
     res = ReActAgent(llm, Toolbox(doc)).run("What is the authentication code?")
     assert res.answer == "ALPHA7392BETA"
-    assert res.citations == [cid]  # 999 was never seen -> dropped
+    assert res.citations == [cid] and res.dropped_citations == [999]  # 999 was never seen
     assert res.tool_calls == 1 and res.stopped == "answered"
     assert "ALPHA7392BETA" in res.steps[0].observation
 

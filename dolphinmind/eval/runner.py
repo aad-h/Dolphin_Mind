@@ -47,8 +47,8 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, TextIO, Tuple,
 
 from ..agent.budget import estimate_tokens, metered_chat, reports_usage  # noqa: F401 - estimate_tokens re-exported
 from ..agent.llm import LLM, LLMError, Message
-from ..agent.multi import MultiAgent
-from ..agent.react import ReActAgent
+from ..agent.multi import MultiAgent, MultiAgentResult
+from ..agent.react import AgentResult, ReActAgent
 from ..agent.tools import Document, Toolbox
 from ..rerank import CrossEncoderReranker, LLMReranker, Reranker, rerank
 from ..retrieval import (BM25Retriever, HashingEmbedder, HybridRetriever, Retriever, SemanticRetriever,
@@ -225,6 +225,9 @@ class Prediction:
     citations: List[int] = field(default_factory=list)
     cited_chunks: List[str] = field(default_factory=list)
     tool_calls: int = 0
+    seen_chunks: Optional[List[str]] = None  # everything the model was shown; None: exactly the cited chunks
+    dropped_citations: List[int] = field(default_factory=list)
+    stopped: str = ""
 
 
 def _ask(llm: LLM, context: str, question: str) -> str:
@@ -263,16 +266,21 @@ def _hybrid(llm: LLM, idx: DocIndex, question: str) -> Prediction:
     return _retrieve_and_ask(llm, idx, idx.ranked("hybrid"), question)
 
 
+def _agent_prediction(res: Union[AgentResult, MultiAgentResult], toolbox: Toolbox) -> Prediction:
+    chunks = toolbox.doc.chunks
+    cited = [chunks[i] for i in res.citations if 0 <= i < len(chunks)]
+    return Prediction(res.answer, list(res.citations), cited, res.tool_calls, seen_chunks=toolbox.shown(),
+                      dropped_citations=list(res.dropped_citations), stopped=res.stopped)
+
+
 def _react(llm: LLM, idx: DocIndex, question: str) -> Prediction:
-    res = ReActAgent(llm, idx.toolbox(), max_steps=idx.cfg.max_steps).run(question)
-    cited = [idx.doc.chunks[i] for i in res.citations if 0 <= i < len(idx.doc.chunks)]
-    return Prediction(res.answer, list(res.citations), cited, res.tool_calls)
+    toolbox = idx.toolbox()
+    return _agent_prediction(ReActAgent(llm, toolbox, max_steps=idx.cfg.max_steps).run(question), toolbox)
 
 
 def _multi(llm: LLM, idx: DocIndex, question: str) -> Prediction:
-    res = MultiAgent(llm, idx.toolbox(), max_steps=idx.cfg.max_steps).run(question)
-    cited = [idx.doc.chunks[i] for i in res.citations if 0 <= i < len(idx.doc.chunks)]
-    return Prediction(res.answer, list(res.citations), cited, res.tool_calls)
+    toolbox = idx.toolbox()
+    return _agent_prediction(MultiAgent(llm, toolbox, max_steps=idx.cfg.max_steps).run(question), toolbox)
 
 
 _RUNNERS: Dict[str, Callable[[LLM, DocIndex, str], Prediction]] = {
@@ -293,7 +301,8 @@ class EvalRow:
 
     def to_dict(self) -> Dict[str, Any]:
         d = self.score.to_dict()
-        d["citations"] = " ".join(map(str, d["citations"]))
+        for k in ("citations", "dropped_citations"):
+            d[k] = " ".join(map(str, d[k]))
         d["doc_id"], d["error"] = self.doc_id, self.error
         return {k: ("" if v is None else v) for k, v in d.items()}
 
@@ -376,13 +385,17 @@ def run_eval(
                 errors += 1
                 if errors > cfg.max_errors:
                     raise LLMError(f"aborting after {errors} backend errors; last: {e}") from e
-                pred, error = Prediction(ERROR_ANSWER), str(e)
+                pred, error = Prediction(ERROR_ANSWER), str(e) or type(e).__name__
             latency = time.perf_counter() - t0
             p1, c1 = metered.snapshot()
             score = score_question(
                 item, pred.answer, pred.cited_chunks, pred.citations, tool_calls=pred.tool_calls,
                 prompt_tokens=p1 - p0, completion_tokens=c1 - c0, latency_s=latency,
                 prices=cfg.prices, system=system,
+                # what a failed run had already shown the model is lost, so leave it undefined
+                seen_chunks=None if error else
+                pred.cited_chunks if pred.seen_chunks is None else pred.seen_chunks,
+                dropped_citations=pred.dropped_citations, stopped=pred.stopped,
             )
             rows.append(EvalRow(score, item.doc_id, error))
             if progress:
@@ -397,7 +410,8 @@ def run_eval(
 
 CSV_FIELDS = ("system", "doc_id", "id", "type", "gold", "prediction", "exact", "fuzzy", "f1",
               "evidence_recall", "citation_precision", "citations", "tool_calls", "prompt_tokens",
-              "completion_tokens", "total_tokens", "latency_s", "cost_usd", "error")
+              "completion_tokens", "total_tokens", "latency_s", "cost_usd", "error", "seen_recall",
+              "dropped_citations", "stopped")
 
 
 def write_csv(run: EvalRun, path: str | Path) -> None:

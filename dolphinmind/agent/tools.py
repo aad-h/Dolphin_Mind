@@ -63,6 +63,10 @@ class Toolbox:
         self.seen.update(ids)
         return "\n\n".join(f"[chunk {i}] {self.doc.chunks[i][: self.max_chars]}" for i in ids)
 
+    def shown(self) -> List[str]:
+        """The text of every chunk shown since the last reset, truncated exactly as the model saw it."""
+        return [self.doc.chunks[i][: self.max_chars] for i in sorted(self.seen)]
+
     # -- tools ---------------------------------------------------------------
     def search_doc(self, query: str, k: int = 3) -> str:
         if self.retriever is None:

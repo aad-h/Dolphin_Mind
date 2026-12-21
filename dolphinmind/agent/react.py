@@ -6,7 +6,7 @@ import json
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, List, Optional
+from typing import Any, Callable, List, Optional, Tuple
 
 from .llm import LLM
 from .tools import Toolbox
@@ -43,6 +43,7 @@ class AgentResult:
     citations: List[int]
     steps: List[Step] = field(default_factory=list)
     stopped: str = "answered"  # answered | max_steps | parse_errors
+    dropped_citations: List[int] = field(default_factory=list)  # ids the model cited but was never shown
 
     @property
     def tool_calls(self) -> int:
@@ -108,9 +109,10 @@ class ReActAgent:
                          tool_error=obs.startswith("error:"))
             return obs
 
-    def _seen_citations(self, action: dict) -> List[int]:
-        """The action's citations minus chunks the agent never saw: no hallucinated sources."""
-        return [c for c in int_ids(action.get("citations")) if c in self.toolbox.seen]
+    def _split_citations(self, action: dict) -> Tuple[List[int], List[int]]:
+        """The action's citations as ``(shown, dropped)``: ids the agent never saw are hallucinated sources."""
+        ids, seen = int_ids(action.get("citations")), self.toolbox.seen
+        return [c for c in ids if c in seen], [c for c in ids if c not in seen]
 
     def _run(self, question: str, on_step: Optional[Callable[[Step], None]]) -> AgentResult:
         messages = [
@@ -135,11 +137,11 @@ class ReActAgent:
 
             thought = str(action.get("thought", ""))
             if action.get("answer") is not None:  # "answer": null next to a tool call is not an answer
-                valid = self._seen_citations(action)
+                valid, dropped = self._split_citations(action)
                 steps.append(Step(thought, None, {}, "", time.time() - t0))
                 if on_step is not None:
                     on_step(steps[-1])
-                return AgentResult(str(action["answer"]).strip(), valid, steps)
+                return AgentResult(str(action["answer"]).strip(), valid, steps, dropped_citations=dropped)
 
             name, args = action.get("tool"), action.get("args") or {}
             if not isinstance(args, dict):
@@ -158,5 +160,6 @@ class ReActAgent:
         except ValueError:
             return AgentResult("not found", [], steps, stopped="max_steps")
         answer = action.get("answer")
-        return AgentResult("not found" if answer is None else str(answer).strip(),
-                           self._seen_citations(action), steps, stopped="max_steps")
+        valid, dropped = self._split_citations(action)
+        return AgentResult("not found" if answer is None else str(answer).strip(), valid, steps,
+                           stopped="max_steps", dropped_citations=dropped)

@@ -182,6 +182,14 @@ def test_synthesis_cannot_cite_unverified_chunks(doc):
     res = MultiAgent(llm, Toolbox(doc)).run(QUESTION)
     assert res.findings[0].attempts == 2
     assert res.answer == "Tuholm" and res.citations == [c1, c2]
+    assert res.dropped_citations == []  # the retry fixed the first attempt's unseen citation
+
+
+def test_unseen_citations_of_a_flagged_finding_are_reported(doc):
+    llm = ScriptedLLM([act(sub_questions=["q"]), act(answer="Tuholm", citations=[1]),
+                       act(answer="Tuholm", citations=[2, 3])])
+    res = MultiAgent(llm, Toolbox(doc)).run("q")
+    assert res.findings[0].flagged and res.dropped_citations == [2, 3]  # the last attempt's
 
 
 def test_null_synthesis_answer_is_not_found(doc):

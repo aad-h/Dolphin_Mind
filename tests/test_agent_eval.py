@@ -271,6 +271,43 @@ def test_backend_error_at_the_step_limit_is_not_scored_as_a_correct_abstention(b
     assert run.rows[0].error == "HTTP 503" and not run.rows[0].score.fuzzy
 
 
+def test_rows_record_what_the_model_was_shown(bench, tmp_path):
+    class ReadsButGivesUp:
+        """Finds the evidence, then cites a chunk it never saw and gets the answer wrong."""
+
+        def __init__(self, item):
+            self.item = item
+
+        def chat(self, messages):
+            if messages[0]["content"] == ANSWER_SYSTEM:
+                return "wrong"
+            if len(messages) == 2:
+                return json.dumps({"tool": "grep", "args": {"pattern": re.escape(self.item.evidence[0])}})
+            return json.dumps({"answer": "wrong", "citations": [99999]})
+
+    item = next(it for it in bench.items if it.type == "single_hop")
+    run = run_eval([item], {"hay": bench.text}, ReadsButGivesUp(item), ["truncation", "bm25", "react"], CFG)
+    by = {s.system: s for s in run.scores()}
+    assert by["react"].seen_recall == 1.0 and by["react"].evidence_recall == 0.0  # read it, didn't cite it
+    assert by["react"].dropped_citations == [99999] and by["react"].stopped == "answered"
+    for name in ("truncation", "bm25"):  # single-pass: shown == cited
+        assert by[name].seen_recall == by[name].evidence_recall and by[name].stopped == ""
+
+    write_csv(run, tmp_path / "e.csv")
+    row = list(csv.DictReader((tmp_path / "e.csv").open()))[-1]
+    assert (row["seen_recall"], row["dropped_citations"], row["stopped"]) == ("1.0", "99999", "answered")
+
+    failed = run_eval([item], {"hay": bench.text}, _Flaky(1), ["truncation"], CFG)
+    assert failed.rows[0].score.seen_recall is None
+
+
+def test_shown_text_is_truncated_like_the_observation():
+    tb = Toolbox(Document("alpha beta gamma delta."), max_chars=10)
+    assert tb.shown() == []
+    tb.read_section(0)
+    assert tb.shown() == ["alpha beta"]
+
+
 def test_csv_and_markdown(bench, tmp_path):
     run = run_eval(bench.items, {"hay": bench.text}, ReaderLLM(bench.items),
                    cfg=EvalConfig(chunk_size=128, overlap=32, top_k=4, prices=(1.0, 2.0)),
