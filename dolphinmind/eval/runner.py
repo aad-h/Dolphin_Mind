@@ -54,13 +54,13 @@ from ..rerank import CrossEncoderReranker, LLMReranker, Reranker, rerank
 from ..retrieval import (BM25Retriever, HashingEmbedder, HybridRetriever, Retriever, SemanticRetriever,
                          fixed_chunks)
 from .dataset import QUESTION_TYPES, UNANSWERABLE, EvalItem, check_evidence, load_jsonl
+from .errors import AGENT_SYSTEMS as _AGENTS
 from .metrics import METRICS, QuestionScore, score_question, summarize
 from .significance import compare_systems, format_significance
 
 SYSTEMS = ("truncation", "rag", "dolphinmind", "bm25", "hybrid", "react", "multi")
 # opt-in: the retrieval variants, and "multi", which costs several LLM calls per question
 DEFAULT_SYSTEMS = ("truncation", "rag", "dolphinmind", "react")
-_AGENTS = frozenset({"react", "multi"})
 _NEEDS_EMBEDDER = frozenset({"rag", "dolphinmind", "hybrid"})
 ERROR_ANSWER = "[error]"
 RERANKERS = ("none", "cross-encoder", "llm")

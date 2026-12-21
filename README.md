@@ -326,6 +326,7 @@ with percentile-bootstrap 95% confidence intervals:
 | `f1` | SQuAD-style token F1 |
 | `evidence_recall` | citation faithfulness: share of gold evidence found in the chunks the agent cited |
 | `citation_precision` | share of cited chunks that contain any gold evidence |
+| `seen_recall` | share of gold evidence in the text the model was shown, cited or not (CSV column, used by the error analysis) |
 | `tool_calls`, `total_tokens`, `latency_s`, `cost_usd` | cost per question |
 
 Unanswerable questions count as correct only when the system abstains
@@ -414,6 +415,31 @@ python run_significance.py results/agent_eval.csv --baseline truncation   # each
 python run_significance.py results/ablation.csv --metric evidence_recall  # each cell vs the best cell
 ```
 
+### Error analysis
+
+`run_error_analysis.py` puts every wrong answer of a saved eval or ablation CSV into exactly
+one category (the first that applies) and prints the breakdown per system or ablation cell:
+
+| Category | The answer is wrong because |
+|----------|-----------------------------|
+| `backend_error` | the model call failed |
+| `format_error` | the agent kept replying with something other than a JSON action |
+| `hallucinated_citation` | it answered citing a chunk id no tool had shown it |
+| `false_answer` | it answered an unanswerable question |
+| `retrieval_miss` | some gold evidence never reached the model |
+| `wrong_abstention` | all the evidence was shown, but it said "not found" |
+| `wrong_answer` | all the evidence was shown, and it still answered wrongly |
+
+```bash
+python run_error_analysis.py results/agent_eval.csv --by-type --examples 3
+python run_error_analysis.py results/ablation.csv --out results/errors.csv   # wrong rows + error_type, for reading by hand
+```
+
+The rules use only what the run recorded (no judge model). For that, result CSVs carry
+`seen_recall` (share of the evidence in the text shown to the model, cited or not),
+`dropped_citations` and `stopped`. In older files without these columns, hallucinated citations and
+format errors can't be told apart, and an agent error is `unclassified` unless all the evidence was cited.
+
 ## Project structure
 
 ```
@@ -427,11 +453,12 @@ dolphinmind/
                    # tracing (in-memory spans + OpenTelemetry export), CLI
   server/          # FastAPI service: document + response caches, /ask, SSE /ask/stream, /traces
   eval/            # benchmark JSONL schema, synthetic question generator, metrics + bootstrap CIs,
-                   # paired significance tests, system comparison runner, ablation grid
+                   # paired significance tests, error analysis, system comparison runner, ablation grid
 run_benchmark.py   # reproduces the results table
 run_agent_eval.py  # truncation vs plain RAG vs DolphinMind vs ReAct agent -> CSV + summary
 run_ablation.py    # resumable grid over chunk size, top-k, steps, retriever, reranker -> CSV + table
 run_significance.py # paired McNemar / bootstrap tests from a saved eval or ablation CSV
+run_error_analysis.py # why wrong answers were wrong, from a saved eval or ablation CSV
 Dockerfile         # CPU-only image of the HTTP service (requirements-server.txt)
 tests/             # GPU-free unit tests (pytest)
 notebooks/
