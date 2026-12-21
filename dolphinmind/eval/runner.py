@@ -55,6 +55,7 @@ from ..retrieval import (BM25Retriever, HashingEmbedder, HybridRetriever, Retrie
                          fixed_chunks)
 from .dataset import QUESTION_TYPES, UNANSWERABLE, EvalItem, check_evidence, load_jsonl
 from .errors import AGENT_SYSTEMS as _AGENTS
+from .errors import CORRECTNESS, error_breakdown, format_errors
 from .metrics import METRICS, QuestionScore, score_question, summarize
 from .significance import compare_systems, format_significance
 
@@ -438,8 +439,8 @@ def paired_values(run: EvalRun, metric: str) -> Dict[str, Dict[Tuple[str, str], 
 
 def format_comparison(run: EvalRun, *, n_boot: int = 2000, seed: Optional[int] = 0, sig_metric: str = "fuzzy",
                       baseline: Optional[str] = None) -> str:
-    """Markdown: overall metrics per system, fuzzy accuracy per question type (95% bootstrap CIs), then
-    paired significance tests on ``sig_metric`` between systems (all pairs, or each vs ``baseline``)."""
+    """Markdown: overall metrics per system, fuzzy accuracy per question type (95% bootstrap CIs), wrong
+    answers by cause, then paired significance tests on ``sig_metric`` between systems (all pairs, or each vs ``baseline``)."""
     metrics = ["exact", "fuzzy", "evidence_recall", "tool_calls", "total_tokens", "latency_s"]
     if any(s.cost_usd is not None for s in run.scores()):
         metrics.append("cost_usd")
@@ -463,6 +464,14 @@ def format_comparison(run: EvalRun, *, n_boot: int = 2000, seed: Optional[int] =
             lines.append(f"| {system} | " + " | ".join(
                 cell(summ[t]["fuzzy"], "fuzzy") if t in summ else "n/a" for t in types) + " |")
 
+    correct_by = sig_metric if sig_metric in CORRECTNESS else "fuzzy"
+    errors = error_breakdown([r.to_dict() for r in run.rows], metric=correct_by)
+    any_wrong = any(b.wrong for b in errors.values())
+    if any_wrong:
+        errors = {(s,): errors[(s,)] for s in run.systems}  # same row order as the other tables
+        lines += ["", f"Wrong answers ({correct_by}) by cause, count (% of the system's wrong answers):", "",
+                  format_errors(errors)]
+
     if len(run.systems) > 1:
         if sig_metric not in METRICS:
             raise ValueError(f"unknown metric {sig_metric!r}; choose from {', '.join(METRICS)}")
@@ -473,6 +482,9 @@ def format_comparison(run: EvalRun, *, n_boot: int = 2000, seed: Optional[int] =
         lines += ["", f"Paired significance on {what}{vs}, same questions:", "", format_significance(comps)]
 
     notes = ["Cells are mean [95% bootstrap CI]; evidence_recall is retrieval recall for single-pass systems."]
+    if any_wrong:
+        notes.append("retrieval_miss: some evidence never reached the model; wrong_abstention / wrong_answer: all of "
+                     "it did. Examples: run_error_analysis.py CSV --examples 3.")
     if len(run.systems) > 1:
         test = "exact McNemar test on the questions only one system got right" \
             if sig_metric in ("exact", "fuzzy") else "paired bootstrap of the per-question difference"

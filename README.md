@@ -418,7 +418,8 @@ python run_significance.py results/ablation.csv --metric evidence_recall  # each
 ### Error analysis
 
 `run_error_analysis.py` puts every wrong answer of a saved eval or ablation CSV into exactly
-one category (the first that applies) and prints the breakdown per system or ablation cell:
+one category (the first that applies) and prints the breakdown per system or ablation cell.
+`run_agent_eval.py` includes the per-system table in its summary:
 
 | Category | The answer is wrong because |
 |----------|-----------------------------|

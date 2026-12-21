@@ -114,6 +114,28 @@ def test_categories_from_an_actual_agent_run():
     assert [classify(r.to_dict()) for r in run.rows] == want
 
 
+def test_eval_summary_breaks_down_wrong_answers():
+    from dolphinmind.eval import EvalRun, format_comparison
+    from dolphinmind.eval.dataset import EvalItem
+    from dolphinmind.eval.metrics import score_question
+    from dolphinmind.eval.runner import EvalRow
+
+    item = EvalItem("q1", "Where?", "Tuholm", "single_hop", ["Ann was born in Tuholm."])
+
+    def scored(system, prediction, shown):
+        return EvalRow(score_question(item, prediction, shown, system=system, seen_chunks=shown))
+
+    run = EvalRun([scored("react", "Varrow", item.evidence), scored("truncation", "not found", ["Bob sells salt."])])
+    md = format_comparison(run, n_boot=20)
+    table = md.split("Wrong answers (fuzzy) by cause")[1].splitlines()[2:]
+    assert table[2] == "| truncation | 1 | 1 | 0 | 0 | 0 | 0 | 1 (100%) | 0 | 0 |"  # canonical system order
+    assert table[3] == "| react | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 (100%) |"
+    assert "Wrong answers (exact)" in format_comparison(run, n_boot=20, sig_metric="exact")
+
+    perfect = EvalRun([scored("react", "Tuholm", item.evidence)])
+    assert "Wrong answers" not in format_comparison(perfect, n_boot=20)
+
+
 # -- command line ------------------------------------------------------------------------
 
 def _write(path, rows, fields=None):
