@@ -441,6 +441,26 @@ The rules use only what the run recorded (no judge model). For that, result CSVs
 `dropped_citations` and `stopped`. In older files without these columns, hallucinated citations and
 format errors can't be told apart, and an agent error is `unclassified` unless all the evidence was cited.
 
+### Charts
+
+`run_charts.py` draws two charts from a saved eval or ablation CSV, each with 95% bootstrap CIs:
+**accuracy vs mean tokens per question** (one point per system or ablation cell, log-scale tokens,
+the Pareto front filled and joined: nothing else is both cheaper and at least as accurate) and
+**accuracy by question type** (grouped bars). The plotted numbers are written next to each image
+as CSV. matplotlib is optional (`pip install matplotlib`): without it only the data CSVs are written.
+
+```bash
+python run_charts.py results/agent_eval.csv                       # -> results/charts/accuracy_vs_tokens.png, ...
+python run_charts.py results/ablation.csv --out-dir figs --format svg --metric exact
+python run_agent_eval.py data/haystack20000.jsonl --charts         # or draw them right after a run
+python run_ablation.py data/haystack20000.jsonl --charts figs --chart-format svg
+```
+
+With `--charts`, the runners plot `--sig-metric` when it is an accuracy (`exact`, `fuzzy`, `f1`,
+`evidence_recall`) and `fuzzy` otherwise; the ablation charts cover the same cells and questions
+as its summary table. The charts show whatever the CSV holds: runs with a scripted or fake model
+only show that the pipeline works, so label them as such wherever they appear.
+
 ## Project structure
 
 ```
@@ -454,12 +474,13 @@ dolphinmind/
                    # tracing (in-memory spans + OpenTelemetry export), CLI
   server/          # FastAPI service: document + response caches, /ask, SSE /ask/stream, /traces
   eval/            # benchmark JSONL schema, synthetic question generator, metrics + bootstrap CIs,
-                   # paired significance tests, error analysis, system comparison runner, ablation grid
+                   # paired significance tests, error analysis, charts, system comparison runner, ablation grid
 run_benchmark.py   # reproduces the results table
 run_agent_eval.py  # truncation vs plain RAG vs DolphinMind vs ReAct agent -> CSV + summary
 run_ablation.py    # resumable grid over chunk size, top-k, steps, retriever, reranker -> CSV + table
 run_significance.py # paired McNemar / bootstrap tests from a saved eval or ablation CSV
 run_error_analysis.py # why wrong answers were wrong, from a saved eval or ablation CSV
+run_charts.py      # accuracy-vs-tokens and accuracy-by-type charts (matplotlib optional) from a saved CSV
 Dockerfile         # CPU-only image of the HTTP service (requirements-server.txt)
 tests/             # GPU-free unit tests (pytest)
 notebooks/

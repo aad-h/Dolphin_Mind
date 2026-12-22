@@ -53,6 +53,7 @@ from ..agent.tools import Document, Toolbox
 from ..rerank import CrossEncoderReranker, LLMReranker, Reranker, rerank
 from ..retrieval import (BM25Retriever, HashingEmbedder, HybridRetriever, Retriever, SemanticRetriever,
                          fixed_chunks)
+from .charts import FORMATS, charts_for_run
 from .dataset import QUESTION_TYPES, UNANSWERABLE, EvalItem, check_evidence, load_jsonl
 from .errors import AGENT_SYSTEMS as _AGENTS
 from .errors import CORRECTNESS, error_breakdown, format_errors
@@ -546,6 +547,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seed", type=int, default=0, help="bootstrap seed (default: 0)")
     p.add_argument("--out", default="results/agent_eval.csv",
                    help="CSV path; the summary goes next to it as .md (default: results/agent_eval.csv)")
+    p.add_argument("--charts", nargs="?", const="", metavar="DIR",
+                   help="also write accuracy-vs-tokens and accuracy-by-type charts (data CSVs; images need "
+                        "matplotlib) to DIR (default: charts/ next to --out)")
+    p.add_argument("--chart-format", choices=FORMATS, default="png", help="chart image format (default: png)")
     p.add_argument("--quiet", action="store_true", help="no per-question progress on stderr")
     return p
 
@@ -674,4 +679,12 @@ def main(argv: Optional[List[str]] = None, *, llm: Optional[LLM] = None, embedde
     out.with_suffix(".md").write_text(summary + "\n", encoding="utf-8")
     print(summary, file=stdout)
     print(f"\nwrote {out} and {out.with_suffix('.md')}", file=stderr)
+    if args.charts is not None:
+        try:
+            charts_for_run([r.to_dict() for r in run.rows], CSV_FIELDS, args.charts or out.parent / "charts",
+                           metric=args.sig_metric, fmt=args.chart_format, n_boot=args.n_boot, seed=args.seed,
+                           stderr=stderr)
+        except (OSError, ValueError) as e:
+            print(f"error: charts: {e}", file=stderr)
+            return 2
     return 0

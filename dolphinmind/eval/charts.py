@@ -269,6 +269,20 @@ def chart_rows(rows: Sequence[Mapping[str, Any]], fields: Sequence[str]) -> tupl
     return [dict(r) for r in rows], "system"
 
 
+def charts_for_run(rows: Sequence[Mapping[str, Any]], fields: Sequence[str], out_dir: str | Path, *,
+                   metric: str = "fuzzy", fmt: str = "png", n_boot: int = 2000, seed: Optional[int] = 0,
+                   stderr: TextIO = sys.stderr) -> List[Path]:
+    """``--charts`` of the eval and ablation runners: write the charts, report what was written on
+    ``stderr`` (and that only data was written without matplotlib). A metric that is not an accuracy
+    falls back to ``fuzzy``. Returns the written paths."""
+    metric = metric if metric in ACCURACY_METRICS else "fuzzy"
+    rows, key = chart_rows(rows, fields)
+    written = write_charts(rows, out_dir, metric=metric, key=key, fmt=fmt, n_boot=n_boot, seed=seed)
+    what = "charts" if matplotlib_available() else "chart data (matplotlib not installed, no images)"
+    print(f"wrote {what} to {out_dir}: {', '.join(p.name for p in written)}", file=stderr)
+    return written
+
+
 # -- command line --------------------------------------------------------------------
 
 def build_parser() -> argparse.ArgumentParser:

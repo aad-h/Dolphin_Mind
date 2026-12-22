@@ -373,6 +373,25 @@ def test_cli_bm25_never_loads_an_embedder(dataset, bench, tmp_path, monkeypatch)
     assert "| bm25 |" in out
 
 
+def test_cli_charts(dataset, bench, tmp_path, monkeypatch):
+    out_csv = tmp_path / "res" / "eval.csv"
+    argv = [str(dataset), "--systems", "truncation,bm25", "--quiet", "--n-boot", "30", "--out", str(out_csv)]
+    code, _, err = _main(argv + ["--charts"], llm=ReaderLLM(bench.items))
+    assert code == 0, err
+    charts = out_csv.parent / "charts"
+    with open(charts / "accuracy_vs_tokens.csv", newline="") as f:
+        groups = [r["group"] for r in csv.DictReader(f)]
+    assert groups == ["truncation", "bm25"] and f"wrote charts to {charts}" in err
+    assert (charts / "accuracy_by_type.png").exists()
+
+    monkeypatch.setattr("dolphinmind.eval.charts.matplotlib_available", lambda: False)
+    code, _, err = _main(argv + ["--charts", str(tmp_path / "figs"), "--sig-metric", "latency_s"],
+                         llm=ReaderLLM(bench.items))
+    assert code == 0 and "matplotlib not installed" in err
+    assert sorted(p.name for p in (tmp_path / "figs").iterdir()) == ["accuracy_by_type.csv", "accuracy_vs_tokens.csv"]
+    assert (tmp_path / "figs" / "accuracy_vs_tokens.csv").read_text().startswith("group,n,fuzzy,")  # not latency
+
+
 def test_cli_doc_override_and_missing_doc(tmp_path, bench):
     items = [EvalItem(**{**it.to_dict(), "doc_id": ""}) for it in bench.items[:2]]
     save_jsonl(items, tmp_path / "qs.jsonl")

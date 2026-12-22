@@ -254,6 +254,22 @@ def test_cli_end_to_end_resume_and_limit(dataset, bench, tmp_path, monkeypatch):
         assert tuple(next(csv.reader(f))) == ABLATION_CSV_FIELDS
 
 
+def test_cli_charts_follow_the_summary(dataset, bench, tmp_path):
+    out_csv = tmp_path / "abl.csv"
+    base = [str(dataset), "--systems", "truncation", "--top-ks", "1", "--n-boot", "20", "--quiet",
+            "--out", str(out_csv)]
+    code, _, err = _main(base + ["--chunk-sizes", "64,128"], llm=ReaderLLM(bench.items))
+    assert code == 0, err
+    code, _, err = _main(base + ["--chunk-sizes", "64", "--limit", "3", "--charts", str(tmp_path / "c"),
+                                 "--chart-format", "svg", "--sig-metric", "exact"], llm=ReaderLLM(bench.items))
+    assert code == 0, err
+    with open(tmp_path / "c" / "accuracy_vs_tokens.csv", newline="") as f:
+        rows = list(csv.DictReader(f))
+    # only this grid's cell on this run's questions, though the CSV holds more
+    assert [(r["group"], r["n"]) for r in rows] == [("truncation cs=64 k=1", "3")] and "exact" in rows[0]
+    assert (tmp_path / "c" / "accuracy_vs_tokens.svg").exists()
+
+
 def test_cli_errors(dataset, tmp_path):
     code, _, err = _main([str(dataset), "--systems", "dolphinmind"], llm=ReaderLLM([]))
     assert code == 2 and "unknown system" in err

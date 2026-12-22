@@ -37,6 +37,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set,
 from ..agent.budget import reports_usage
 from ..agent.llm import LLM, LLMError
 from ..rerank import CrossEncoderReranker, LLMReranker
+from .charts import FORMATS, charts_for_run
 from .dataset import QUESTION_TYPES, EvalItem, check_evidence
 from .metrics import METRICS, bootstrap_ci
 from .runner import (CSV_FIELDS, RERANKERS, SEARCH_RETRIEVERS, EvalConfig, EvalRow, RerankerSpec, _build_embedder,
@@ -430,6 +431,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seed", type=int, default=0, help="bootstrap seed (default: 0)")
     p.add_argument("--out", default="results/ablation.csv",
                    help="CSV path, resumed if it exists; the table goes next to it as .md (default: results/ablation.csv)")
+    p.add_argument("--charts", nargs="?", const="", metavar="DIR",
+                   help="also write accuracy-vs-tokens and accuracy-by-type charts, one point / bar per cell (data "
+                        "CSVs; images need matplotlib) to DIR (default: charts/ next to --out)")
+    p.add_argument("--chart-format", choices=FORMATS, default="png", help="chart image format (default: png)")
     p.add_argument("--fresh", action="store_true", help="discard rows already in --out and start over")
     p.add_argument("--dry-run", action="store_true", help="list the cells and question count, run nothing")
     p.add_argument("--quiet", action="store_true", help="no per-question progress on stderr")
@@ -521,4 +526,16 @@ def main(argv: Optional[List[str]] = None, *, llm: Optional[LLM] = None, embedde
     print(summary, file=stdout)
     print(f"\n{result.ran} evaluated, {result.skipped} resumed of {total}; wrote {out} and "
           f"{out.with_suffix('.md')}", file=stderr)
+    if args.charts is not None:
+        # same rows as the summary: this grid's cells on this run's questions
+        keys = {c.key for c in result.cells}
+        rows = [r for r in result.rows if _row_key(r)[0] in keys and _row_key(r)[1:] in result.item_keys]
+        try:
+            if rows:
+                charts_for_run(rows, ABLATION_CSV_FIELDS, args.charts or out.parent / "charts",
+                               metric=args.sig_metric, fmt=args.chart_format, n_boot=args.n_boot, seed=args.seed,
+                               stderr=stderr)
+        except (OSError, ValueError) as e:
+            print(f"error: charts: {e}", file=stderr)
+            return 2
     return code
