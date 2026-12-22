@@ -11,6 +11,7 @@ from dolphinmind.agent.tools import Document, Toolbox
 from dolphinmind.eval import (QUESTION_TYPES, UNANSWERABLE, EvalItem, check_evidence, generate, load_jsonl,
                               plant_sentences, save_jsonl)
 from dolphinmind.eval import cli
+from dolphinmind.eval.generator import DIFFICULTIES, difficulty_level
 from dolphinmind.evaluation import make_haystack
 
 
@@ -146,6 +147,95 @@ def test_planted_facts_are_findable_by_agent_tools():
         assert all(ev in obs for ev in it.evidence)
 
 
+# -- harder questions ------------------------------------------------------------
+
+def test_default_items_record_difficulty():
+    bench = generate(make_haystack(4_000), n_questions=8, seed=1)
+    want = {"single_hop": (1, "easy"), "multi_hop": (2, "medium"), "numeric": (2, "medium"),
+            "unanswerable": (0, "medium")}
+    for it in bench.items:
+        assert (it.metadata["hops"], it.metadata["difficulty"]) == want[it.type]
+        assert it.metadata["confusers"] == 0 and "bridges" not in it.metadata
+        assert it.type == "unanswerable" or "distractors" not in it.metadata
+
+
+@pytest.mark.parametrize("type_, hops, confusers, level", [
+    ("single_hop", 1, 0, "easy"), ("single_hop", 1, 2, "medium"), ("multi_hop", 2, 0, "medium"),
+    ("multi_hop", 3, 0, "hard"), ("multi_hop", 2, 1, "hard"), ("unanswerable", 0, 0, "medium"),
+    ("unanswerable", 0, 3, "hard"), ("numeric", 2, 1, "hard"),
+])
+def test_difficulty_level(type_, hops, confusers, level):
+    assert difficulty_level(type_, hops, confusers) == level and level in DIFFICULTIES
+
+
+def test_three_hop_chains():
+    text = make_haystack(6_000)
+    bench = generate(text, n_questions=24, types=["multi_hop"], seed=4, max_hops=3)
+    three = [it for it in bench.items if it.metadata["hops"] == 3]
+    assert 0 < len(three) < 24  # a mix of 2- and 3-hop chains
+    assert check_evidence(bench.items, {"doc": bench.text}) == []
+    tb = Toolbox(Document(bench.text))
+    for it in three:
+        first, teacher = it.metadata["bridges"]
+        assert len(it.evidence) == 3 and it.metadata["difficulty"] == "hard"
+        assert "the teacher of the " in it.question
+        assert first in it.evidence[0] and first in it.evidence[1] and teacher in it.evidence[1]
+        assert teacher in it.evidence[2] and it.answer in it.evidence[2] and it.answer.lower() not in text.lower()
+        # each hop is findable by grepping the entity the previous one revealed
+        assert it.evidence[1] in tb.grep(first, k=5) and it.evidence[2] in tb.grep(teacher, k=5)
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_confusers_are_planted_near_misses_that_never_answer(seed):
+    text = make_haystack(8_000)
+    bench = generate(text, n_questions=16, seed=seed, max_hops=3, confusers=2)
+    assert check_evidence(bench.items, {"doc": bench.text}) == []
+    all_evidence = {e for it in bench.items for e in it.evidence}
+    for it in bench.items:
+        meta = it.metadata
+        assert meta["confusers"] == 2 and meta["difficulty"] == "hard" or it.type == "single_hop"
+        near = meta["distractors"][-2:]
+        assert len(meta["distractors"]) == 2 + (it.type == "unanswerable")
+        assert len(meta["depths"]) == len(it.evidence) + len(meta["distractors"])
+        for c in near:
+            assert c in bench.text and c not in all_evidence
+            if it.type != "unanswerable":
+                assert it.answer not in c  # a near miss never states the answer
+        if it.type == "numeric":
+            stated = re.findall(r"In (\w+), the [\w ]+ of (\w+) produced", " ".join(it.evidence + near))
+            assert len(stated) == len(set(stated))  # no season gets two figures for one place
+        if it.type == "unanswerable" and "produce in" in it.question:
+            season = it.question.rsplit(" ", 1)[-1].rstrip("?")
+            place = re.search(r"of (\w+) produce", it.question).group(1)
+            assert f"In {season}, the" not in " ".join(d for d in meta["distractors"] if f"of {place} " in d)
+
+
+def test_similar_place_shares_the_stem():
+    bench = generate(make_haystack(6_000), n_questions=40, types=["single_hop"], seed=0, confusers=3)
+    similar = 0
+    for it in bench.items:
+        if it.question.startswith("Who is the"):
+            role, place = re.match(r"Who is the (.+) of (\w+)\?", it.question).groups()
+            for c in it.metadata["distractors"]:
+                m = re.match(r"The (.+) of (\w+) is", c)
+                assert m and (m.group(1) != role) != (m.group(2) != place)  # exactly one of the two differs
+                if m.group(2) != place:
+                    similar += 1
+                    assert m.group(2)[:2] == place[:2]
+    assert similar > 0
+
+
+def test_hard_knobs_validated_and_defaults_unchanged():
+    text = make_haystack(2_000)
+    with pytest.raises(ValueError):
+        generate(text, 4, max_hops=4)
+    with pytest.raises(ValueError):
+        generate(text, 4, confusers=-1)
+    a = generate(text, 8, seed=3)
+    b = generate(text, 8, seed=3, max_hops=2, confusers=0)
+    assert a.text == b.text and a.items == b.items
+
+
 # -- CLI -------------------------------------------------------------------------
 
 def test_cli_writes_doc_and_dataset(tmp_path, capsys):
@@ -160,9 +250,17 @@ def test_cli_writes_doc_and_dataset(tmp_path, capsys):
     assert (out / "haystack2000.jsonl").exists()
     assert "moby: 6 questions" in capsys.readouterr().out
 
+    assert cli.main(["--haystack", "3000", "--out", str(out), "-n", "8", "--max-hops", "3",
+                     "--confusers", "1"]) == 0
+    items = load_jsonl(out / "haystack3000.jsonl")
+    assert all(it.metadata["confusers"] == 1 for it in items)
+    assert "hard=" in capsys.readouterr().out
+
 
 @pytest.mark.parametrize("argv", [["--out", "x"], ["--haystack", "100", "--out", "x", "--types", "bogus"],
-                                  ["missing.txt", "--out", "x"], ["--haystack", "100", "--out", "x", "-n", "0"]])
+                                  ["missing.txt", "--out", "x"], ["--haystack", "100", "--out", "x", "-n", "0"],
+                                  ["--haystack", "100", "--out", "x", "--confusers", "4"],
+                                  ["--haystack", "100", "--out", "x", "--max-hops", "1"]])
 def test_cli_bad_usage(argv, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     with pytest.raises(SystemExit) as e:

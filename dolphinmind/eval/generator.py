@@ -11,6 +11,18 @@ writes questions whose answers depend on them:
 
 Every name is invented and checked against the source text, and every entity is
 used by one question only, so no planted fact can answer a different question.
+
+Two knobs make the questions harder (both off by default, which keeps earlier seeds' output):
+
+* ``max_hops=3`` lets half of the ``multi_hop`` questions chain three facts through two
+  bridge entities (role -> person -> teacher -> fact)
+* ``confusers=k`` plants ``k`` near-miss facts per question: the same relation about a
+  similar-looking entity (``Brenholm`` / ``Brengate``), a different role of the same place, a
+  different animal of the same person, a relative's birthplace, another season's figure. They
+  never answer the question, but a reader matching on surface overlap picks them up.
+
+Every item's metadata records ``hops`` (facts to chain), ``confusers`` (near misses planted)
+and ``difficulty`` (``easy`` / ``medium`` / ``hard``, see :func:`difficulty_level`).
 """
 
 from __future__ import annotations
@@ -34,6 +46,9 @@ _ANIMALS = ["raven", "mule", "tortoise", "falcon", "goat", "ferret"]
 _GOODS = [("sacks of flour", "mill"), ("barrels of cider", "press"), ("bolts of cloth", "loom house"),
           ("crates of salt", "salt works")]
 _SEASONS = ["spring", "summer", "autumn", "winter"]
+_RELATIVES = ["sister", "brother", "mother", "cousin"]
+DIFFICULTIES = ("easy", "medium", "hard")
+MAX_CONFUSERS = 3
 
 
 @dataclass
@@ -46,6 +61,8 @@ class _Plan:
     evidence: List[str]
     distractors: List[str] = field(default_factory=list)
     metadata: Dict[str, object] = field(default_factory=dict)
+    hops: int = 1
+    confuse: Optional[Callable[[], str]] = None  # makes one fresh near-miss fact for this question
 
 
 @dataclass
@@ -89,36 +106,91 @@ class _Names:
     def place(self) -> str:
         return self._fresh(lambda: self._syllables(1).capitalize() + self.rng.choice(_PLACE_SUFFIXES))
 
+    def similar_place(self, place: str) -> str:
+        """A fresh place with the same stem and another suffix (``Brenholm`` -> ``Brengate``), else any place."""
+        suffix = next((x for x in _PLACE_SUFFIXES if place.endswith(x)), None)
+        if suffix is not None:
+            stem = place[: -len(suffix)]
+            for other in self.rng.sample(_PLACE_SUFFIXES, len(_PLACE_SUFFIXES)):
+                name = stem + other
+                if name not in self.used and name.lower() not in self.source_words:
+                    self.used.add(name)
+                    return name
+        return self.place()
+
 
 # -- question templates ----------------------------------------------------------
 
-def _single_hop(rng: random.Random, n: _Names) -> _Plan:
+def _role_elsewhere(rng: random.Random, n: _Names, role: str, place: str) -> str:
+    """Near miss for "the <role> of <place>": the same role of a similar place, or another role of it."""
+    if rng.random() < 0.5:
+        return f"The {role} of {n.similar_place(place)} is {n.person()}."
+    return f"The {rng.choice([r for r in _ROLES if r != role])} of {place} is {n.person()}."
+
+
+def _born_elsewhere(rng: random.Random, n: _Names, person: str) -> str:
+    return f"{person}'s {rng.choice(_RELATIVES)} was born in {n.place()}."
+
+
+def _other_pet(rng: random.Random, n: _Names, person: str, animal: str) -> str:
+    return f"{person} keeps a {rng.choice([a for a in _ANIMALS if a != animal])} named {n.word()}."
+
+
+def _single_hop(rng: random.Random, n: _Names, max_hops: int = 2) -> _Plan:
     kind = rng.randrange(3)
     if kind == 0:
         role, place, person = rng.choice(_ROLES), n.place(), n.person()
         return _Plan("single_hop", f"Who is the {role} of {place}?", person,
-                     [f"The {role} of {place} is {person}."])
+                     [f"The {role} of {place} is {person}."], confuse=lambda: _role_elsewhere(rng, n, role, place))
     if kind == 1:
         person, animal, pet = n.person(), rng.choice(_ANIMALS), n.word()
         return _Plan("single_hop", f"What is the name of {person}'s {animal}?", pet,
-                     [f"{person} keeps a {animal} named {pet}."])
+                     [f"{person} keeps a {animal} named {pet}."], confuse=lambda: _other_pet(rng, n, person, animal))
     person, town = n.person(), n.place()
-    return _Plan("single_hop", f"In which town was {person} born?", town, [f"{person} was born in {town}."])
+    return _Plan("single_hop", f"In which town was {person} born?", town, [f"{person} was born in {town}."],
+                 confuse=lambda: _born_elsewhere(rng, n, person))
 
 
-def _multi_hop(rng: random.Random, n: _Names) -> _Plan:
+def _multi_hop(rng: random.Random, n: _Names, max_hops: int = 2) -> _Plan:
     role, place, person = rng.choice(_ROLES), n.place(), n.person()
-    bridge = f"The {role} of {place} is {person}."
+    chain = [f"The {role} of {place} is {person}."]
+    subject, bridges = f"the {role} of {place}", [person]
+    if max_hops >= 3 and rng.random() < 0.5:  # no draw at the default, so earlier seeds are unchanged
+        teacher = n.person()
+        chain.append(f"{person} was trained by {teacher}.")
+        subject, bridges = f"the teacher of {subject}", [person, teacher]
+    last = bridges[-1]
+    meta: Dict[str, object] = {"bridge": person}
+    if len(bridges) > 1:
+        meta["bridges"] = list(bridges)
     if rng.random() < 0.5:
         town = n.place()
-        return _Plan("multi_hop", f"In which town was the {role} of {place} born?", town,
-                     [bridge, f"{person} was born in {town}."], metadata={"bridge": person})
+        return _Plan("multi_hop", f"In which town was {subject} born?", town,
+                     chain + [f"{last} was born in {town}."], metadata=meta, hops=len(chain) + 1,
+                     confuse=lambda: _born_elsewhere(rng, n, last))
     animal, pet = rng.choice(_ANIMALS), n.word()
-    return _Plan("multi_hop", f"What is the name of the {animal} kept by the {role} of {place}?", pet,
-                 [bridge, f"{person} keeps a {animal} named {pet}."], metadata={"bridge": person})
+    return _Plan("multi_hop", f"What is the name of the {animal} kept by {subject}?", pet,
+                 chain + [f"{last} keeps a {animal} named {pet}."], metadata=meta, hops=len(chain) + 1,
+                 confuse=lambda: _other_pet(rng, n, last, animal))
 
 
-def _numeric(rng: random.Random, n: _Names) -> _Plan:
+def _figure_elsewhere(rng: random.Random, n: _Names, works: str, place: str, goods: str, asked: Sequence[str],
+                      stated: set[str], avoid: Sequence[int]) -> str:
+    """Near miss for a production figure: another season at the same place, or an asked season at a similar
+    place. ``stated`` holds the seasons already given a figure for ``place`` (asked ones included, so an
+    unanswerable question's season is never stated); it is updated, so no season gets two figures."""
+    value = rng.randint(20, 900)
+    while value in avoid:
+        value = rng.randint(20, 900)
+    free = [x for x in _SEASONS if x not in stated]
+    if free and rng.random() < 0.5:
+        season = rng.choice(free)
+        stated.add(season)
+        return f"In {season}, the {works} of {place} produced {value} {goods}."
+    return f"In {rng.choice(list(asked))}, the {works} of {n.similar_place(place)} produced {value} {goods}."
+
+
+def _numeric(rng: random.Random, n: _Names, max_hops: int = 2) -> _Plan:
     goods, works = rng.choice(_GOODS)
     place = n.place()
     s1, s2 = rng.sample(_SEASONS, 2)
@@ -129,26 +201,44 @@ def _numeric(rng: random.Random, n: _Names) -> _Plan:
              f"In {s2}, the {works} of {place} produced {b} {goods}."]
     if rng.random() < 0.5:
         q = f"How many {goods} did the {works} of {place} produce in {s1} and {s2} combined?"
-        return _Plan("numeric", q, str(a + b), facts, metadata={"op": "sum", "operands": [a, b]})
-    hi, lo = (s1, s2) if a > b else (s2, s1)
-    q = f"How many more {goods} did the {works} of {place} produce in {hi} than in {lo}?"
-    return _Plan("numeric", q, str(abs(a - b)), facts, metadata={"op": "difference", "operands": [a, b]})
+        answer, meta = a + b, {"op": "sum", "operands": [a, b]}
+    else:
+        hi, lo = (s1, s2) if a > b else (s2, s1)
+        q = f"How many more {goods} did the {works} of {place} produce in {hi} than in {lo}?"
+        answer, meta = abs(a - b), {"op": "difference", "operands": [a, b]}
+    stated = {s1, s2}
+    return _Plan("numeric", q, str(answer), facts, metadata=meta, hops=2,
+                 confuse=lambda: _figure_elsewhere(rng, n, works, place, goods, (s1, s2), stated, (a, b, answer)))
 
 
-def _unanswerable(rng: random.Random, n: _Names) -> _Plan:
+def _unanswerable(rng: random.Random, n: _Names, max_hops: int = 2) -> _Plan:
     """Mention the entity (so keyword search finds something) but never plant the asked-for fact."""
     if rng.random() < 0.5:
         person, town, animal = n.person(), n.place(), rng.choice(_ANIMALS)
         return _Plan("unanswerable", f"What is the name of {person}'s {animal}?", UNANSWERABLE, [],
-                     distractors=[f"{person} was born in {town}."])
+                     distractors=[f"{person} was born in {town}."], hops=0,
+                     confuse=lambda: _other_pet(rng, n, person, animal))
     goods, works = rng.choice(_GOODS)
     place = n.place()
     s1, s2 = rng.sample(_SEASONS, 2)
+    stated = {s1, s2}  # s1 has the distractor's figure, s2 must never get one
     return _Plan("unanswerable", f"How many {goods} did the {works} of {place} produce in {s2}?", UNANSWERABLE, [],
-                 distractors=[f"In {s1}, the {works} of {place} produced {rng.randint(20, 900)} {goods}."])
+                 distractors=[f"In {s1}, the {works} of {place} produced {rng.randint(20, 900)} {goods}."], hops=0,
+                 confuse=lambda: _figure_elsewhere(rng, n, works, place, goods, (s2,), stated, ()))
 
 
-_TEMPLATES: Dict[str, Callable[[random.Random, _Names], _Plan]] = {
+def difficulty_level(type_: str, hops: int, confusers: int) -> str:
+    """``easy`` / ``medium`` / ``hard`` from how much has to be combined and whether near misses compete.
+
+    One point per fact beyond the first that must be chained or combined (``hops - 1``), one for an
+    unanswerable question (the reader must notice the fact is absent), one if near misses were planted:
+    0 is easy, 1 medium, 2 or more hard.
+    """
+    points = max(hops - 1, 0) + (type_ == "unanswerable") + (confusers > 0)
+    return DIFFICULTIES[min(points, 2)]
+
+
+_TEMPLATES: Dict[str, Callable[[random.Random, _Names, int], _Plan]] = {
     "single_hop": _single_hop,
     "multi_hop": _multi_hop,
     "numeric": _numeric,
@@ -181,14 +271,22 @@ def generate(
     seed: int = 0,
     doc_id: str = "doc",
     id_prefix: Optional[str] = None,
+    max_hops: int = 2,
+    confusers: int = 0,
 ) -> SyntheticBenchmark:
     """Plant facts into ``text`` and return the document plus ``n_questions`` items.
 
     Question types are assigned round-robin from ``types`` so the mix is balanced.
+    ``max_hops`` (2 or 3) is the longest ``multi_hop`` chain; ``confusers`` (0 to
+    :data:`MAX_CONFUSERS`) near-miss facts are planted per question.
     The same ``seed`` and inputs always produce the same benchmark.
     """
     if n_questions < 1:
         raise ValueError("n_questions must be >= 1")
+    if max_hops not in (2, 3):
+        raise ValueError("max_hops must be 2 or 3")
+    if not 0 <= confusers <= MAX_CONFUSERS:
+        raise ValueError(f"confusers must be between 0 and {MAX_CONFUSERS}")
     unknown = [t for t in types if t not in _TEMPLATES]
     if unknown or not types:
         raise ValueError(f"types must be a non-empty subset of {QUESTION_TYPES}, got {list(types)}")
@@ -197,7 +295,10 @@ def generate(
 
     rng = random.Random(seed)
     names = _Names(rng, text)
-    plans = [_TEMPLATES[types[i % len(types)]](rng, names) for i in range(n_questions)]
+    plans = [_TEMPLATES[types[i % len(types)]](rng, names, max_hops) for i in range(n_questions)]
+    for p in plans:
+        if p.confuse is not None:
+            p.distractors += [p.confuse() for _ in range(confusers)]
 
     sentences = [s for p in plans for s in p.evidence + p.distractors]
     doc, depths = plant_sentences(text, sentences, rng)
@@ -207,7 +308,9 @@ def generate(
     pos = 0
     for i, p in enumerate(plans):
         k = len(p.evidence) + len(p.distractors)
-        meta = dict(p.metadata, depths=[round(d, 4) for d in depths[pos: pos + k]])
+        meta = dict(p.metadata, depths=[round(d, 4) for d in depths[pos: pos + k]], hops=p.hops,
+                    confusers=confusers if p.confuse is not None else 0)
+        meta["difficulty"] = difficulty_level(p.type, p.hops, int(meta["confusers"]))
         if p.distractors:
             meta["distractors"] = list(p.distractors)
         pos += k

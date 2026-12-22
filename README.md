@@ -312,6 +312,19 @@ python -m dolphinmind.eval --haystack 20000 --out data/ --types single_hop,numer
 
 Question types are balanced round-robin, generation is deterministic per `--seed`,
 and every evidence string is checked to appear verbatim in the written document.
+
+Two knobs make the benchmark harder (both off by default; default output is unchanged):
+`--max-hops 3` turns half of the `multi_hop` questions into 3-hop chains ("In which town was
+the teacher of the harbour master of Brenholm born?"), and `--confusers K` (0–3) plants K
+near-miss facts per question that never answer it: the same relation about a similar-looking
+entity (`Brenholm` / `Brengate`), another role of the same place, another animal of the same
+person, a relative's birthplace, another season's figure. Every item's metadata records
+`hops`, `confusers` and a `difficulty` of `easy` / `medium` / `hard` (one point per extra fact to
+chain, one for unanswerable, one for planted near misses; 0 / 1 / 2+).
+
+```bash
+python -m dolphinmind.eval --haystack 20000 --out data/hard/ -n 60 --max-hops 3 --confusers 2
+```
 Load a dataset with `dolphinmind.eval.load_jsonl` (validates every line).
 
 ### Metrics
