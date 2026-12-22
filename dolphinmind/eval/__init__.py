@@ -1,6 +1,7 @@
-"""Evaluation harness for DolphinAgent: dataset schema, synthetic generator, metrics, system comparison, significance tests, error analysis, ablations."""
+"""Evaluation harness for DolphinAgent: dataset schema, synthetic generator, metrics, system comparison, significance tests, error analysis, ablations, charts."""
 
 from .ablation import AblationGrid, format_ablation, run_ablation
+from .charts import TradeoffPoint, accuracy_by_type, accuracy_vs_tokens, pareto_front, write_charts
 from .dataset import QUESTION_TYPES, UNANSWERABLE, EvalItem, check_evidence, load_jsonl, save_jsonl
 from .errors import CATEGORIES, ErrorBreakdown, classify, error_breakdown, format_errors
 from .generator import SyntheticBenchmark, generate, plant_sentences
@@ -15,6 +16,11 @@ __all__ = [
     "AblationGrid",
     "format_ablation",
     "run_ablation",
+    "TradeoffPoint",
+    "accuracy_by_type",
+    "accuracy_vs_tokens",
+    "pareto_front",
+    "write_charts",
     "QUESTION_TYPES",
     "UNANSWERABLE",
     "EvalItem",
