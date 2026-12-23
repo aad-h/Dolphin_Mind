@@ -54,7 +54,7 @@ from ..rerank import CrossEncoderReranker, LLMReranker, Reranker, rerank
 from ..retrieval import (BM25Retriever, HashingEmbedder, HybridRetriever, Retriever, SemanticRetriever,
                          fixed_chunks)
 from .charts import FORMATS, charts_for_run
-from .dataset import QUESTION_TYPES, UNANSWERABLE, EvalItem, check_evidence, load_jsonl
+from .dataset import DIFFICULTIES, QUESTION_TYPES, UNANSWERABLE, EvalItem, check_evidence, load_jsonl
 from .errors import AGENT_SYSTEMS as _AGENTS
 from .errors import CORRECTNESS, error_breakdown, format_errors
 from .metrics import METRICS, QuestionScore, score_question, summarize
@@ -413,7 +413,7 @@ def run_eval(
 CSV_FIELDS = ("system", "doc_id", "id", "type", "gold", "prediction", "exact", "fuzzy", "f1",
               "evidence_recall", "citation_precision", "citations", "tool_calls", "prompt_tokens",
               "completion_tokens", "total_tokens", "latency_s", "cost_usd", "error", "seen_recall",
-              "dropped_citations", "stopped")
+              "dropped_citations", "stopped", "difficulty")
 
 
 def write_csv(run: EvalRun, path: str | Path) -> None:
@@ -440,12 +440,13 @@ def paired_values(run: EvalRun, metric: str) -> Dict[str, Dict[Tuple[str, str], 
 
 def format_comparison(run: EvalRun, *, n_boot: int = 2000, seed: Optional[int] = 0, sig_metric: str = "fuzzy",
                       baseline: Optional[str] = None) -> str:
-    """Markdown: overall metrics per system, fuzzy accuracy per question type (95% bootstrap CIs), wrong
+    """Markdown: overall metrics per system, fuzzy accuracy per question type and per difficulty level (when the
+    dataset records one; 95% bootstrap CIs), wrong
     answers by cause, then paired significance tests on ``sig_metric`` between systems (all pairs, or each vs ``baseline``)."""
     metrics = ["exact", "fuzzy", "evidence_recall", "tool_calls", "total_tokens", "latency_s"]
     if any(s.cost_usd is not None for s in run.scores()):
         metrics.append("cost_usd")
-    summaries = {s: summarize(run.scores(s), n_boot=n_boot, seed=seed) for s in run.systems}
+    summaries = {s: summarize(run.scores(s), by_difficulty=True, n_boot=n_boot, seed=seed) for s in run.systems}
 
     def cell(est: Any, m: str) -> str:
         if m == "cost_usd":
@@ -464,6 +465,15 @@ def format_comparison(run: EvalRun, *, n_boot: int = 2000, seed: Optional[int] =
         for system, summ in summaries.items():
             lines.append(f"| {system} | " + " | ".join(
                 cell(summ[t]["fuzzy"], "fuzzy") if t in summ else "n/a" for t in types) + " |")
+
+    levels = [d for d in DIFFICULTIES if any(d in summ for summ in summaries.values())]
+    if levels:
+        lines += ["", "Fuzzy accuracy (%) by difficulty:", "",
+                  "| system | " + " | ".join(f"{d} (n)" for d in levels) + " |", "|" + "---|" * (len(levels) + 1)]
+        for system, summ in summaries.items():
+            lines.append(f"| {system} | " + " | ".join(
+                f"{cell(summ[d]['fuzzy'], 'fuzzy')} ({summ[d]['fuzzy'].n})" if d in summ else "n/a"
+                for d in levels) + " |")
 
     correct_by = sig_metric if sig_metric in CORRECTNESS else "fuzzy"
     errors = error_breakdown([r.to_dict() for r in run.rows], metric=correct_by)

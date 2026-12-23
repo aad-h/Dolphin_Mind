@@ -190,3 +190,20 @@ def test_summarize_groups_and_table():
     assert lines[0].startswith("| group | n | exact |") and len(lines) == 2 + 4
     assert "| all | 4 | 75.0 [" in table
     assert "| unanswerable | 1 | 100.0 [100.0, 100.0] | 100.0 [100.0, 100.0] | n/a |" in table
+
+
+def test_summarize_by_difficulty():
+    scores = [_score("a", "single_hop", True), _score("b", "multi_hop", False), _score("c", "numeric", True),
+              _score("d", "single_hop", False)]
+    for s, level in zip(scores, ["easy", "hard", "hard", ""]):
+        s.difficulty = level
+    summ = summarize(scores, by_difficulty=True, n_boot=200)
+    assert list(summ) == ["all", "single_hop", "multi_hop", "numeric", "easy", "hard"]  # no empty "medium"
+    assert summ["hard"]["exact"].mean == 0.5 and summ["hard"]["exact"].n == 2
+    assert summ["easy"]["exact"].n == 1  # the unlabelled score only counts in "all" and its type
+    assert "easy" not in summarize(scores, n_boot=200)
+
+
+def test_score_question_records_difficulty():
+    assert score_question(_item(metadata={"difficulty": "hard"}), "x").difficulty == "hard"
+    assert score_question(_item(), "x").difficulty == ""

@@ -364,7 +364,9 @@ print(format_summary(summarize(scores)))   # | group | n | exact | fuzzy | ... w
 
 `run_agent_eval.py` runs four systems (plus the opt-in `bm25`, `hybrid` and `multi`) on a JSONL benchmark with the same chat
 backend and the same context budget, then writes a per-question CSV and a markdown
-summary (mean [95% bootstrap CI] per system, plus accuracy per question type):
+summary (mean [95% bootstrap CI] per system, plus accuracy per question type and, when the
+dataset records it, per `easy` / `medium` / `hard` difficulty with the question count; the CSV
+carries a `difficulty` column):
 
 | System | What the model sees |
 |--------|---------------------|

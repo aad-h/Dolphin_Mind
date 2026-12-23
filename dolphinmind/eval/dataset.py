@@ -22,6 +22,7 @@ from typing import Any, Dict, Iterable, List, Union
 QUESTION_TYPES = ("single_hop", "multi_hop", "numeric", "unanswerable", "aggregate")
 DEFAULT_TYPES = QUESTION_TYPES[:4]  # what the generator plants unless asked; ``aggregate`` is opt-in
 UNANSWERABLE = "not found"
+DIFFICULTIES = ("easy", "medium", "hard")  # ``metadata["difficulty"]`` levels set by the generator
 
 _REQUIRED = ("id", "question", "answer", "type")
 

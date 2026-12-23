@@ -328,6 +328,10 @@ def test_csv_and_markdown(bench, tmp_path):
     assert [ln.split(" | ")[0] for ln in lines[2:6]] == ["| truncation", "| rag", "| dolphinmind", "| react"]
     assert "| system | single_hop | multi_hop | numeric | unanswerable |" in md
     assert "| react | 100.0 [100.0, 100.0] |" in md
+    levels = {r["difficulty"] for r in rows}
+    assert levels == {"easy", "medium"}  # default generator mix: single_hop easy, the rest medium
+    assert "Fuzzy accuracy (%) by difficulty:" in md and "| system | easy (n) | medium (n) |" in md
+    assert "| react | 100.0 [100.0, 100.0] (3) | 100.0 [100.0, 100.0] (9) |" in md
     assert "Token counts are estimated" in md
 
 
@@ -671,3 +675,21 @@ def test_cli_baseline_and_sig_metric(dataset, bench, tmp_path):
     with pytest.raises(SystemExit) as e:
         _main([str(dataset), "--systems", "rag,react", "--baseline", "truncation"])
     assert e.value.code == 2
+
+
+def test_difficulty_table_needs_recorded_difficulty(bench):
+    plain = [EvalItem(**{**it.to_dict(), "metadata": {}}) for it in bench.items[:4]]
+    run = run_eval(plain, {"hay": bench.text}, ReaderLLM(plain), ["truncation", "bm25"], CFG)
+    assert all(r.score.difficulty == "" for r in run.rows)
+    assert "by difficulty" not in format_comparison(run, n_boot=100)
+
+
+def test_aggregate_questions_through_the_runner(tmp_path):
+    bench = generate(make_haystack(6_000), n_questions=4, types=["aggregate", "single_hop"], seed=2, doc_id="hay",
+                     confusers=1)
+    run = run_eval(bench.items, {"hay": bench.text}, ReaderLLM(bench.items), ["truncation", "react"], CFG)
+    react = run.scores("react")
+    # the honest fake reader greps every mention, so the agent finds all of them and is right
+    assert all(s.fuzzy and s.evidence_recall == 1.0 for s in react)
+    md = format_comparison(run, n_boot=100)
+    assert "| system | single_hop | aggregate |" in md and "| system | medium (n) | hard (n) |" in md

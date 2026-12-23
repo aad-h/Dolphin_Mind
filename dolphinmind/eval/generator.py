@@ -34,7 +34,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-from .dataset import DEFAULT_TYPES, QUESTION_TYPES, UNANSWERABLE, EvalItem
+from .dataset import DEFAULT_TYPES, DIFFICULTIES, QUESTION_TYPES, UNANSWERABLE, EvalItem
 
 _BOUNDARY = re.compile(r"(?<=[.!?])\s+")
 
@@ -52,7 +52,6 @@ _RELATIVES = ["sister", "brother", "mother", "cousin"]
 _MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
            "November", "December"]
 AGGREGATE_MENTIONS = (3, 6)  # inclusive range of mentions an aggregate question combines
-DIFFICULTIES = ("easy", "medium", "hard")
 MAX_CONFUSERS = 3
 
 

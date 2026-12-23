@@ -30,7 +30,8 @@ What the model was shown
 Cost
     tool calls, prompt/completion tokens, latency and optional USD cost per
     question; :func:`summarize` reports the mean of every metric with a
-    percentile-bootstrap 95% CI, overall and per question type.
+    percentile-bootstrap 95% CI, overall, per question type and (optionally) per
+    difficulty level recorded in the item's metadata.
 """
 
 from __future__ import annotations
@@ -43,7 +44,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tupl
 
 import numpy as np
 
-from .dataset import UNANSWERABLE, EvalItem
+from .dataset import DIFFICULTIES, UNANSWERABLE, EvalItem
 
 # -- answer normalization ---------------------------------------------------------
 
@@ -192,6 +193,7 @@ class QuestionScore:
     seen_recall: Optional[float] = None
     dropped_citations: List[int] = field(default_factory=list)  # ids cited but never shown to the model
     stopped: str = ""  # how an agent run ended (answered, max_steps, parse_errors, ...)
+    difficulty: str = ""  # the item's metadata["difficulty"] (easy / medium / hard), empty if not recorded
 
     @property
     def total_tokens(self) -> int:
@@ -243,6 +245,7 @@ def score_question(
         system=system,
         seen_recall=None if seen_chunks is None else evidence_recall(item.evidence, seen_chunks),
         dropped_citations=list(dropped_citations), stopped=stopped,
+        difficulty=str(item.metadata.get("difficulty") or ""),
     )
 
 
@@ -337,6 +340,7 @@ def summarize(
     scores: Sequence[QuestionScore],
     *,
     by_type: bool = True,
+    by_difficulty: bool = False,
     n_boot: int = 2000,
     confidence: float = 0.95,
     seed: Optional[int] = 0,
@@ -345,6 +349,7 @@ def summarize(
 
     Returns ``{"all": {metric: Estimate}, "<type>": {...}, ...}``; per-type groups
     appear in :data:`~dolphinmind.eval.dataset.QUESTION_TYPES` order when present.
+    ``by_difficulty`` adds ``"easy"`` / ``"medium"`` / ``"hard"`` groups (those present) after them.
     """
     from .dataset import QUESTION_TYPES
 
@@ -354,6 +359,11 @@ def summarize(
             sub = [s for s in scores if s.type == t]
             if sub:
                 groups[t] = sub
+    if by_difficulty:
+        for d in DIFFICULTIES:
+            sub = [s for s in scores if s.difficulty == d]
+            if sub:
+                groups[d] = sub
     out: Dict[str, Dict[str, Estimate]] = {}
     for name, group in groups.items():
         out[name] = {m: bootstrap_ci([_value(s, m) for s in group], n_boot=n_boot,
