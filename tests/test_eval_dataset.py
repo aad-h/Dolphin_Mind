@@ -8,10 +8,10 @@ from collections import Counter
 import pytest
 
 from dolphinmind.agent.tools import Document, Toolbox
-from dolphinmind.eval import (QUESTION_TYPES, UNANSWERABLE, EvalItem, check_evidence, generate, load_jsonl,
-                              plant_sentences, save_jsonl)
+from dolphinmind.eval import (DEFAULT_TYPES, QUESTION_TYPES, UNANSWERABLE, EvalItem, check_evidence, generate,
+                              load_jsonl, plant_sentences, save_jsonl)
 from dolphinmind.eval import cli
-from dolphinmind.eval.generator import DIFFICULTIES, difficulty_level
+from dolphinmind.eval.generator import AGGREGATE_MENTIONS, DIFFICULTIES, difficulty_level
 from dolphinmind.evaluation import make_haystack
 
 
@@ -93,7 +93,7 @@ def test_plant_sentences_without_boundaries_appends():
 def test_generate_balanced_valid_and_grounded():
     text = make_haystack(6_000)
     bench = generate(text, n_questions=40, seed=3, doc_id="hay")
-    assert Counter(it.type for it in bench.items) == {t: 10 for t in QUESTION_TYPES}
+    assert Counter(it.type for it in bench.items) == {t: 10 for t in DEFAULT_TYPES}
     assert check_evidence(bench.items, {"hay": bench.text}) == []
     assert len({it.id for it in bench.items}) == 40
     assert len({it.question for it in bench.items}) == 40
@@ -255,6 +255,12 @@ def test_cli_writes_doc_and_dataset(tmp_path, capsys):
     items = load_jsonl(out / "haystack3000.jsonl")
     assert all(it.metadata["confusers"] == 1 for it in items)
     assert "hard=" in capsys.readouterr().out
+    assert {it.type for it in items} == set(DEFAULT_TYPES)  # aggregate is opt-in
+
+    assert cli.main(["--haystack", "4000", "--out", str(out), "-n", "4", "--types", "aggregate,numeric"]) == 0
+    items = load_jsonl(out / "haystack4000.jsonl")
+    assert [it.type for it in items] == ["aggregate", "numeric"] * 2
+    assert "aggregate=2" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("argv", [["--out", "x"], ["--haystack", "100", "--out", "x", "--types", "bogus"],
@@ -266,3 +272,59 @@ def test_cli_bad_usage(argv, tmp_path, monkeypatch):
     with pytest.raises(SystemExit) as e:
         cli.main(argv)
     assert e.value.code == 2
+
+
+# -- aggregate questions ---------------------------------------------------------
+
+def test_aggregate_is_a_valid_opt_in_type():
+    assert "aggregate" in QUESTION_TYPES and "aggregate" not in DEFAULT_TYPES
+    assert _item(type="aggregate", answer="2", evidence=["a.", "b."]).type == "aggregate"
+    with pytest.raises(ValueError, match="at least two evidence"):
+        _item(type="aggregate", answer="1", evidence=["a."])
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_aggregate_questions_count_or_sum_scattered_mentions(seed):
+    text = make_haystack(8_000)
+    bench = generate(text, n_questions=12, types=["aggregate"], seed=seed)
+    assert check_evidence(bench.items, {"doc": bench.text}) == []
+    lo, hi = AGGREGATE_MENTIONS
+    ops = set()
+    for it in bench.items:
+        meta = it.metadata
+        k = meta["mentions"]
+        ops.add(meta["op"])
+        assert lo <= k <= hi and len(it.evidence) == k == len(set(it.evidence)) == meta["hops"]
+        assert meta["difficulty"] == "hard" and len(meta["depths"]) == k
+        if meta["op"] == "count":
+            assert it.question.startswith("How many times did") and it.answer == str(k)
+            person, town = re.match(r"How many times did (.+) travel to (\w+)\?", it.question).groups()
+            assert all(f"{person} travelled to {town}." in e for e in it.evidence)
+            assert bench.text.count(f"{person} travelled to {town}.") == k  # no other mention to over-count
+        else:
+            assert int(it.answer) == sum(meta["operands"]) and len(meta["operands"]) == k
+            assert all(f" shipped {v} " in e for v, e in zip(meta["operands"], it.evidence))
+    assert ops == {"count", "sum"}
+
+
+def test_aggregate_confusers_are_distinct_and_not_counted():
+    bench = generate(make_haystack(10_000), n_questions=16, types=["aggregate"], seed=2, confusers=3)
+    assert check_evidence(bench.items, {"doc": bench.text}) == []
+    for it in bench.items:
+        near = it.metadata["distractors"]
+        assert len(near) == 3 == len(set(near)) and not set(near) & set(it.evidence)
+        assert all(c in bench.text for c in near)
+        if it.metadata["op"] == "count":
+            person, town = re.match(r"How many times did (.+) travel to (\w+)\?", it.question).groups()
+            assert all(f"{person} travelled to {town}." not in c for c in near)
+        else:
+            place = re.search(r"of (\w+) ship", it.question).group(1)
+            # a near miss is a similar place's shipment or a receipt, never another shipment from this place
+            assert all(f"of {place} shipped" not in c for c in near)
+            assert all(it.answer not in re.findall(r"\d+", c) for c in near)
+
+
+def test_aggregate_in_a_mixed_benchmark():
+    bench = generate(make_haystack(8_000), n_questions=10, types=QUESTION_TYPES, seed=1)
+    assert Counter(it.type for it in bench.items) == {t: 2 for t in QUESTION_TYPES}
+    assert check_evidence(bench.items, {"doc": bench.text}) == []

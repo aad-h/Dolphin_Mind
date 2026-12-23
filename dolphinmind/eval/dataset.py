@@ -19,7 +19,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Union
 
-QUESTION_TYPES = ("single_hop", "multi_hop", "numeric", "unanswerable")
+QUESTION_TYPES = ("single_hop", "multi_hop", "numeric", "unanswerable", "aggregate")
+DEFAULT_TYPES = QUESTION_TYPES[:4]  # what the generator plants unless asked; ``aggregate`` is opt-in
 UNANSWERABLE = "not found"
 
 _REQUIRED = ("id", "question", "answer", "type")
@@ -57,8 +58,8 @@ class EvalItem:
                 raise ValueError(f"unanswerable items must have answer {UNANSWERABLE!r}")
         elif not self.evidence:
             raise ValueError(f"{self.type} items need at least one evidence string")
-        if self.type == "multi_hop" and len(self.evidence) < 2:
-            raise ValueError("multi_hop items need at least two evidence strings")
+        if self.type in ("multi_hop", "aggregate") and len(self.evidence) < 2:
+            raise ValueError(f"{self.type} items need at least two evidence strings")
         if not isinstance(self.doc_id, str):
             raise ValueError("doc_id must be a string")
         if not isinstance(self.metadata, dict):

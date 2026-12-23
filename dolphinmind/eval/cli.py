@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import List, Optional, TextIO
 
 from ..evaluation import make_haystack
-from .dataset import QUESTION_TYPES, check_evidence, save_jsonl
+from .dataset import DEFAULT_TYPES, QUESTION_TYPES, check_evidence, save_jsonl
 from .generator import DIFFICULTIES, MAX_CONFUSERS, generate
 
 
@@ -25,8 +25,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="use a synthetic haystack of this many words instead of (or as well as) files")
     p.add_argument("--out", required=True, help="output directory")
     p.add_argument("-n", "--questions", type=int, default=40, help="questions per document (default: 40)")
-    p.add_argument("--types", default=",".join(QUESTION_TYPES),
-                   help=f"comma-separated question types (default: {','.join(QUESTION_TYPES)})")
+    p.add_argument("--types", default=",".join(DEFAULT_TYPES),
+                   help=f"comma-separated question types from {','.join(QUESTION_TYPES)} "
+                        f"(default: {','.join(DEFAULT_TYPES)})")
     p.add_argument("--max-hops", type=int, choices=(2, 3), default=2,
                    help="longest multi_hop chain; 3 makes half of them 3-hop (default: 2)")
     p.add_argument("--confusers", type=int, choices=range(MAX_CONFUSERS + 1), default=0, metavar="K",

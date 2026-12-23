@@ -8,6 +8,8 @@ writes questions whose answers depend on them:
 * ``multi_hop``    two sentences linked by a bridge entity, planted independently
 * ``numeric``      two quantities that must be added or subtracted
 * ``unanswerable`` the entity is mentioned, but the asked-for fact never is
+* ``aggregate``    3-6 scattered mentions that must all be found and counted or summed
+  ("How many times did X travel to Y?"); opt-in, not part of the default mix
 
 Every name is invented and checked against the source text, and every entity is
 used by one question only, so no planted fact can answer a different question.
@@ -32,7 +34,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-from .dataset import QUESTION_TYPES, UNANSWERABLE, EvalItem
+from .dataset import DEFAULT_TYPES, QUESTION_TYPES, UNANSWERABLE, EvalItem
 
 _BOUNDARY = re.compile(r"(?<=[.!?])\s+")
 
@@ -47,6 +49,9 @@ _GOODS = [("sacks of flour", "mill"), ("barrels of cider", "press"), ("bolts of 
           ("crates of salt", "salt works")]
 _SEASONS = ["spring", "summer", "autumn", "winter"]
 _RELATIVES = ["sister", "brother", "mother", "cousin"]
+_MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+           "November", "December"]
+AGGREGATE_MENTIONS = (3, 6)  # inclusive range of mentions an aggregate question combines
 DIFFICULTIES = ("easy", "medium", "hard")
 MAX_CONFUSERS = 3
 
@@ -227,6 +232,58 @@ def _unanswerable(rng: random.Random, n: _Names, max_hops: int = 2) -> _Plan:
                  confuse=lambda: _figure_elsewhere(rng, n, works, place, goods, (s2,), stated, ()))
 
 
+def _distinct(make: Callable[[], str], seen: set[str]) -> str:
+    """Call ``make`` until it returns a sentence not in ``seen`` (then record it), so near misses never repeat."""
+    for _ in range(100):
+        sentence = make()
+        if sentence not in seen:
+            seen.add(sentence)
+            return sentence
+    raise RuntimeError("could not make a distinct near miss")
+
+
+def _aggregate(rng: random.Random, n: _Names, max_hops: int = 2) -> _Plan:
+    """Several mentions scattered through the text that must all be found: a count of trips or a sum of shipments.
+
+    Near misses: a relative's trip or a trip to a similar-named town; a shipment from a similar-named place, or
+    goods the same place received rather than shipped.
+    """
+    k = rng.randint(*AGGREGATE_MENTIONS)
+    months = rng.sample(_MONTHS, k)
+    seen: set[str] = set()
+    if rng.random() < 0.5:
+        person, town = n.person(), n.place()
+        facts = [f"In {m}, {person} travelled to {town}." for m in months]
+        seen.update(facts)
+
+        def trip_elsewhere() -> str:
+            month = rng.choice(_MONTHS)
+            if rng.random() < 0.5:
+                return f"In {month}, {person}'s {rng.choice(_RELATIVES)} travelled to {town}."
+            return f"In {month}, {person} travelled to {n.similar_place(town)}."
+
+        return _Plan("aggregate", f"How many times did {person} travel to {town}?", str(k), facts,
+                     metadata={"op": "count", "mentions": k}, hops=k, confuse=lambda: _distinct(trip_elsewhere, seen))
+    goods, works = rng.choice(_GOODS)
+    place = n.place()
+    values = [rng.randint(5, 90) for _ in months]
+    total = sum(values)
+    facts = [f"In {m}, the {works} of {place} shipped {v} {goods}." for m, v in zip(months, values)]
+    seen.update(facts)
+
+    def shipment_elsewhere() -> str:
+        value = rng.randint(5, 90)
+        while value in values or value == total:
+            value = rng.randint(5, 90)
+        if rng.random() < 0.5:
+            return f"In {rng.choice(_MONTHS)}, the {works} of {n.similar_place(place)} shipped {value} {goods}."
+        return f"In {rng.choice(_MONTHS)}, the {works} of {place} received {value} {goods}."
+
+    return _Plan("aggregate", f"How many {goods} did the {works} of {place} ship in total?", str(total), facts,
+                 metadata={"op": "sum", "mentions": k, "operands": values}, hops=k,
+                 confuse=lambda: _distinct(shipment_elsewhere, seen))
+
+
 def difficulty_level(type_: str, hops: int, confusers: int) -> str:
     """``easy`` / ``medium`` / ``hard`` from how much has to be combined and whether near misses compete.
 
@@ -243,6 +300,7 @@ _TEMPLATES: Dict[str, Callable[[random.Random, _Names, int], _Plan]] = {
     "multi_hop": _multi_hop,
     "numeric": _numeric,
     "unanswerable": _unanswerable,
+    "aggregate": _aggregate,
 }
 
 
@@ -267,7 +325,7 @@ def plant_sentences(text: str, sentences: Sequence[str], rng: random.Random) -> 
 def generate(
     text: str,
     n_questions: int = 40,
-    types: Sequence[str] = QUESTION_TYPES,
+    types: Sequence[str] = DEFAULT_TYPES,
     seed: int = 0,
     doc_id: str = "doc",
     id_prefix: Optional[str] = None,
@@ -276,7 +334,8 @@ def generate(
 ) -> SyntheticBenchmark:
     """Plant facts into ``text`` and return the document plus ``n_questions`` items.
 
-    Question types are assigned round-robin from ``types`` so the mix is balanced.
+    Question types are assigned round-robin from ``types`` so the mix is balanced; the default
+    :data:`~dolphinmind.eval.dataset.DEFAULT_TYPES` leaves out the opt-in ``aggregate`` type.
     ``max_hops`` (2 or 3) is the longest ``multi_hop`` chain; ``confusers`` (0 to
     :data:`MAX_CONFUSERS`) near-miss facts are planted per question.
     The same ``seed`` and inputs always produce the same benchmark.

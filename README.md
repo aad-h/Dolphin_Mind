@@ -304,6 +304,7 @@ sentence boundaries, so answers can only come from the document:
 | `multi_hop` | two sentences linked by a bridge entity, planted independently |
 | `numeric` | sum or difference of two planted quantities |
 | `unanswerable` | the entity is mentioned but the fact never is; gold answer `"not found"` |
+| `aggregate` | 3–6 mentions scattered through the text that must all be found and counted ("How many times did X travel to Y?") or summed ("How many crates of salt did the salt works of Z ship in total?"); opt-in with `--types` |
 
 ```bash
 python -m dolphinmind.eval moby.txt pride.txt --out data/ -n 100   # data/moby.txt + data/moby.jsonl, ...
@@ -324,7 +325,13 @@ chain, one for unanswerable, one for planted near misses; 0 / 1 / 2+).
 
 ```bash
 python -m dolphinmind.eval --haystack 20000 --out data/hard/ -n 60 --max-hops 3 --confusers 2
+python -m dolphinmind.eval --haystack 20000 --out data/agg/ -n 40 \
+    --types single_hop,multi_hop,numeric,unanswerable,aggregate --confusers 1
 ```
+
+`aggregate` questions are always `hard` (every mention is a fact to combine); their near misses
+are a relative's trip, a trip to a similar-named town, a similar place's shipment, or goods the
+place received rather than shipped, so a reader that counts surface matches over-counts.
 Load a dataset with `dolphinmind.eval.load_jsonl` (validates every line).
 
 ### Metrics

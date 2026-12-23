@@ -2,7 +2,7 @@
 
 from .ablation import AblationGrid, format_ablation, run_ablation
 from .charts import TradeoffPoint, accuracy_by_type, accuracy_vs_tokens, pareto_front, write_charts
-from .dataset import QUESTION_TYPES, UNANSWERABLE, EvalItem, check_evidence, load_jsonl, save_jsonl
+from .dataset import DEFAULT_TYPES, QUESTION_TYPES, UNANSWERABLE, EvalItem, check_evidence, load_jsonl, save_jsonl
 from .errors import CATEGORIES, ErrorBreakdown, classify, error_breakdown, format_errors
 from .generator import SyntheticBenchmark, generate, plant_sentences
 from .metrics import (METRICS, Estimate, QuestionScore, bootstrap_ci, citation_precision, evidence_recall,
@@ -21,6 +21,7 @@ __all__ = [
     "accuracy_vs_tokens",
     "pareto_front",
     "write_charts",
+    "DEFAULT_TYPES",
     "QUESTION_TYPES",
     "UNANSWERABLE",
     "EvalItem",
