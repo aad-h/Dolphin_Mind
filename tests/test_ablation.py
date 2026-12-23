@@ -147,24 +147,36 @@ def test_abort_keeps_finished_rows_and_counts_errors_across_cells(bench, tmp_pat
     assert "2 cell(s) marked * or n/a are incomplete" in md
 
 
-def test_resumes_a_file_written_before_the_diagnostic_columns(bench, tmp_path):
+@pytest.mark.parametrize("missing", [("seen_recall", "dropped_citations", "stopped", "difficulty"),  # first release
+                                     ("difficulty",)])  # before difficulty was recorded
+def test_resumes_a_file_written_before_the_diagnostic_columns(bench, tmp_path, missing):
     out, docs = tmp_path / "abl.csv", {"hay": bench.text}
     grid = AblationGrid(chunk_sizes=(64,), top_ks=(2,), systems=("truncation",))
     run_ablation(bench.items[:4], docs, ReaderLLM(bench.items), grid, out)
-    old = [f for f in ABLATION_CSV_FIELDS if f not in ("seen_recall", "dropped_citations", "stopped")]
+    old = [f for f in ABLATION_CSV_FIELDS if f not in missing]
     rows = read_results(out)
     with open(out, "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=old, extrasaction="ignore")
         w.writeheader()
         w.writerows(rows)
 
-    assert read_results(out)[0]["seen_recall"] == ""
+    assert all(read_results(out)[0][f] == "" for f in missing)
     res = run_ablation(bench.items, docs, ReaderLLM(bench.items), grid, out)
     assert (res.skipped, res.ran) == (4, len(bench.items) - 4)
     with open(out, newline="") as f:
         rows = list(csv.DictReader(f))
     assert tuple(rows[0]) == ABLATION_CSV_FIELDS and len(rows) == len(bench.items)
     assert all(None not in r and None not in r.values() for r in rows)  # no misaligned columns
+    assert {r["difficulty"] for r in rows[4:]} == {"easy", "medium"}  # new rows carry it
+
+
+def test_reordered_or_extra_columns_are_still_foreign(bench, tmp_path):
+    out = tmp_path / "abl.csv"
+    for header in (ABLATION_CSV_FIELDS[::-1], ABLATION_CSV_FIELDS + ("extra",),
+                   tuple(f for f in ABLATION_CSV_FIELDS if f != "fuzzy")):
+        out.write_text(",".join(header) + "\n")
+        with pytest.raises(ValueError, match="not an ablation results file"):
+            read_results(out)
 
 
 def test_foreign_csv_and_missing_embedder(bench, tmp_path):

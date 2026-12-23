@@ -57,8 +57,8 @@ _VARIES: Dict[str, frozenset] = {
 }
 PARAM_FIELDS = ("system",) + AXES
 ABLATION_CSV_FIELDS = PARAM_FIELDS + tuple(f for f in CSV_FIELDS if f != "system")
-# columns added after the first release; result files without them can still be read and resumed
-_ADDED_FIELDS = frozenset({"seen_recall", "dropped_citations", "stopped"})
+# columns added after the first release; result files lacking any of them can still be read and resumed
+_ADDED_FIELDS = frozenset({"seen_recall", "dropped_citations", "stopped", "difficulty"})
 
 
 @dataclass(frozen=True)
@@ -152,7 +152,8 @@ def _row_key(row: Dict[str, str]) -> Tuple[Tuple[str, ...], str, str]:
 def read_results(path: str | Path) -> List[Dict[str, str]]:
     """Rows of an ablation CSV (``[]`` if it doesn't exist); raises ``ValueError`` on a foreign header.
 
-    Files written before the :data:`_ADDED_FIELDS` columns existed get them as empty strings.
+    Files written before some or all of the :data:`_ADDED_FIELDS` columns existed get them as empty
+    strings: a header is accepted when it is the current one with only added columns missing.
     """
     path = Path(path)
     if not path.exists() or path.stat().st_size == 0:
@@ -160,8 +161,9 @@ def read_results(path: str | Path) -> List[Dict[str, str]]:
     with open(path, newline="", encoding="utf-8") as f:
         reader = csv.DictReader(f)
         fields = tuple(reader.fieldnames or ())
-        if fields != ABLATION_CSV_FIELDS and fields != tuple(f for f in ABLATION_CSV_FIELDS
-                                                             if f not in _ADDED_FIELDS):
+        present = set(fields)
+        if fields != tuple(f for f in ABLATION_CSV_FIELDS if f in present) or \
+                not set(ABLATION_CSV_FIELDS) - present <= _ADDED_FIELDS:
             raise ValueError(f"{path} is not an ablation results file (unexpected columns); use --fresh "
                              "or another --out")
         return [{f: r.get(f, "") for f in ABLATION_CSV_FIELDS} for r in reader]
