@@ -216,3 +216,39 @@ def test_python_dash_m_entry_point(tmp_path, book):
     )
     assert proc.returncode == 0, proc.stderr
     assert "Answer: not found" in proc.stdout
+
+
+def test_repeated_doc_searches_a_corpus_and_names_cited_documents(tmp_path, book):
+    from dolphinmind.agent import Corpus
+
+    notes = tmp_path / "notes.txt"
+    notes.write_text("The meeting moved to Thursday. The vault code of the archive is 5531.", encoding="utf-8")
+    corpus = Corpus([("book.txt", book.read_text()), ("notes.txt", notes.read_text())])
+    cid = next(i for i, c in enumerate(corpus.chunks) if "5531" in c)
+    script = _script(tmp_path, [
+        {"thought": "scope", "tool": "grep", "args": {"pattern": "vault code", "doc": "notes.txt"}},
+        {"thought": "found", "answer": "5531", "citations": [cid]},
+    ])
+    argv = ["archive code?", "--doc", str(book), "--doc", str(notes), "--backend", "scripted", "--script", str(script)]
+    code, out, err = run(argv)
+    assert code == 0, err
+    assert "Answer: 5531" in out and f"[chunk {cid} | notes.txt #0]" in out
+
+    code, out, err = run(argv + ["--json"])
+    cit = json.loads(out)["citations"][0]
+    assert cit["chunk_id"] == cid and cit["doc"] == "notes.txt" and cit["doc_chunk_id"] == 0
+
+
+def test_doc_names_disambiguate_clashing_file_names():
+    assert cli.doc_names(["a/x.txt", "b/y.txt", "-"]) == ["x.txt", "y.txt", "stdin"]
+    assert cli.doc_names(["a/x.txt", "b/x.txt"]) == ["a/x.txt", "b/x.txt"]
+
+
+def test_empty_document_in_corpus_and_double_stdin_are_rejected(tmp_path, book):
+    empty = tmp_path / "empty.txt"
+    empty.write_text("  \n", encoding="utf-8")
+    code, _, err = run(["q", "--doc", str(book), "--doc", str(empty), "--backend", "scripted", "--script", "x"])
+    assert code == 2 and "empty.txt" in err and "is empty" in err
+    with pytest.raises(SystemExit) as exc:
+        run(["q", "--doc", "-", "--doc", "-"])
+    assert exc.value.code == 2

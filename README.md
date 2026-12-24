@@ -185,6 +185,22 @@ and observation, plus token usage for API backends.
 
 `--doc -` reads the document from stdin. Exit codes: 0 ok, 1 backend error, 2 bad usage.
 
+**Several documents.** Repeat `--doc` to search a corpus:
+`python -m dolphinmind.agent "When did the board approve it?" --doc minutes.txt --doc memo.txt`.
+Each document is chunked on its own and chunk ids run on across documents, so a citation
+still names one chunk; the agent sees every chunk labelled `[chunk 12 | doc: memo.txt]`,
+gets a `list_docs` tool, and can pass `doc="memo.txt"` to `search_doc` or `grep` to search
+one document. Citations print as `[chunk 12 | memo.txt #3]` (global id, document, chunk
+within it) and `--json` adds `doc` and `doc_chunk_id` to each. In code:
+
+```python
+from dolphinmind import default_retriever
+from dolphinmind.agent import Corpus, ReActAgent, Toolbox
+corpus = Corpus([("minutes.txt", minutes), ("memo.txt", memo)])
+res = ReActAgent(llm, Toolbox(corpus, default_retriever())).run(question)
+print([corpus.source(c) for c in res.citations])   # [("memo.txt", 3)]
+```
+
 ### HTTP service
 
 `python -m dolphinmind.server` serves the ReAct agent over HTTP (FastAPI + uvicorn) with the

@@ -1,5 +1,8 @@
 """Command-line entry point: ``python -m dolphinmind.agent "question" --doc book.txt``.
 
+Repeat ``--doc`` to search several documents at once (a :class:`~dolphinmind.agent.tools.Corpus`);
+citations then name the document each chunk came from.
+
 Backends:
   scripted  replay canned JSON replies from ``--script`` (offline demos and tests)
   openai    any OpenAI-compatible endpoint; key from ``DOLPHIN_API_KEY`` only
@@ -10,13 +13,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from typing import Any, List, Optional, TextIO
 
 from ..retrieval import SemanticRetriever, default_retriever
 from .llm import HFChatLLM, LLMError, OpenAICompatLLM, ScriptedLLM
 from .react import AgentResult, ReActAgent, Step
-from .tools import Document, Toolbox
+from .tools import AnyDoc, Corpus, Document, Toolbox, chunk_source
 from .tracing import Tracer, format_trace
 
 BACKENDS = ("scripted", "openai", "hf")
@@ -28,7 +32,8 @@ def build_parser() -> argparse.ArgumentParser:
         description="Ask a question about a long document with the DolphinAgent ReAct loop.",
     )
     p.add_argument("question", help="question to answer")
-    p.add_argument("--doc", required=True, help="path to a UTF-8 text file, or '-' for stdin")
+    p.add_argument("--doc", required=True, action="append", dest="docs", metavar="DOC",
+                   help="path to a UTF-8 text file, or '-' for stdin; repeat to search several documents")
     p.add_argument("--backend", choices=BACKENDS, default="openai", help="chat backend (default: openai)")
     p.add_argument("--model", help="model name (openai: DOLPHIN_MODEL or gpt-4o-mini; hf: Qwen2.5-3B-Instruct)")
     p.add_argument("--base-url", help="OpenAI-compatible base URL (default: DOLPHIN_BASE_URL or OpenAI)")
@@ -76,12 +81,27 @@ def _read_doc(path: str, stdin: TextIO) -> str:
         return f.read()
 
 
+def doc_names(paths: List[str]) -> List[str]:
+    """Display names for ``--doc`` paths: the file name, or the full path when two file names clash."""
+    base = ["stdin" if p == "-" else os.path.basename(p.rstrip("/\\")) or p for p in paths]
+    return [b if base.count(b) == 1 else p for b, p in zip(base, paths)]
+
+
+def citation_dict(doc: AnyDoc, chunk_id: int) -> dict:
+    """JSON view of one cited chunk; corpus chunks also carry their document and local chunk id."""
+    out: dict = {"chunk_id": chunk_id, "text": doc.chunks[chunk_id]}
+    name, local = chunk_source(doc, chunk_id)
+    if name is not None:
+        out.update(doc=name, doc_chunk_id=local)
+    return out
+
+
 def _snippet(text: str, n: int = 160) -> str:
     text = " ".join(text.split())
     return text if len(text) <= n else text[: n - 3] + "..."
 
 
-def format_result(result: AgentResult, doc: Document, trace: bool = False, usage: Any = None) -> str:
+def format_result(result: AgentResult, doc: AnyDoc, trace: bool = False, usage: Any = None) -> str:
     """Human-readable report: optional step trace, then answer, citations and token usage."""
     lines: List[str] = []
     if trace:
@@ -97,7 +117,10 @@ def format_result(result: AgentResult, doc: Document, trace: bool = False, usage
     lines.append(f"Answer: {result.answer}")
     if result.citations:
         lines.append("Citations:")
-        lines += [f"  [chunk {c}] {_snippet(doc.chunks[c])}" for c in result.citations]
+        for c in result.citations:
+            name, local = chunk_source(doc, c)
+            label = f"chunk {c}" if name is None else f"chunk {c} | {name} #{local}"
+            lines.append(f"  [{label}] {_snippet(doc.chunks[c])}")
     else:
         lines.append("Citations: none")
     summary = f"Stopped: {result.stopped} | tool calls: {result.tool_calls}"
@@ -113,10 +136,10 @@ def step_to_dict(step: Step) -> dict:
             "seconds": round(step.seconds, 4)}
 
 
-def result_to_dict(result: AgentResult, doc: Document, usage: Any = None) -> dict:
+def result_to_dict(result: AgentResult, doc: AnyDoc, usage: Any = None) -> dict:
     out = {
         "answer": result.answer,
-        "citations": [{"chunk_id": c, "text": doc.chunks[c]} for c in result.citations],
+        "citations": [citation_dict(doc, c) for c in result.citations],
         "stopped": result.stopped,
         "tool_calls": result.tool_calls,
         "steps": [step_to_dict(s) for s in result.steps],
@@ -137,14 +160,20 @@ def main(argv: Optional[List[str]] = None, stdin: TextIO = sys.stdin, stdout: Te
     if args.overlap >= args.chunk_size:
         parser.error("--overlap must be smaller than --chunk-size")
 
-    try:
-        text = _read_doc(args.doc, stdin)
-    except OSError as e:
-        print(f"error: cannot read --doc: {e}", file=stderr)
-        return 2
-    if not text.strip():
-        print("error: document is empty", file=stderr)
-        return 2
+    if args.docs.count("-") > 1:
+        parser.error("stdin ('-') can be given as --doc only once")
+    texts: List[str] = []
+    for path in args.docs:
+        try:
+            text = _read_doc(path, stdin)
+        except OSError as e:
+            print(f"error: cannot read --doc: {e}", file=stderr)
+            return 2
+        if not text.strip():
+            print("error: document is empty" if len(args.docs) == 1 else f"error: document {path!r} is empty",
+                  file=stderr)
+            return 2
+        texts.append(text)
 
     try:
         llm = build_llm(args)
@@ -152,7 +181,11 @@ def main(argv: Optional[List[str]] = None, stdin: TextIO = sys.stdin, stdout: Te
         print(f"error: {e}", file=stderr)
         return 2
 
-    doc = Document(text, chunk_size=args.chunk_size, overlap=args.overlap)
+    doc: AnyDoc
+    if len(texts) == 1:
+        doc = Document(texts[0], chunk_size=args.chunk_size, overlap=args.overlap)
+    else:
+        doc = Corpus(list(zip(doc_names(args.docs), texts)), chunk_size=args.chunk_size, overlap=args.overlap)
     retriever = default_retriever(SemanticRetriever() if args.semantic else None)
     tracer = Tracer(max_traces=1) if args.spans else None
     try:
