@@ -1,4 +1,5 @@
-"""Tools the agent can call. Each tool works on a chunked Document and records which chunks it showed."""
+"""Tools the agent can call. Each tool works on a chunked Document (or a multi-document Corpus)
+and records which chunks it showed."""
 
 from __future__ import annotations
 
@@ -6,7 +7,7 @@ import ast
 import operator
 import re
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from ..retrieval import Retriever, chunk_sentences
 
@@ -22,6 +23,60 @@ class Document:
 
     def __post_init__(self):
         self.chunks = chunk_sentences(self.text, self.chunk_size, self.overlap) or [self.text]
+
+
+@dataclass
+class Corpus:
+    """Several named documents chunked separately and numbered as one sequence of chunks.
+
+    Chunk ids are global, so retrievers, ``read_section`` and citations work exactly as for a
+    single :class:`Document`; :meth:`source` maps a global id back to ``(document name, chunk
+    id within that document)``. No chunk ever spans two documents. ``text`` joins the
+    documents with blank lines (for size reporting only).
+    """
+
+    documents: Sequence[Tuple[str, str]]  # (name, text), names unique
+    chunk_size: int = 256
+    overlap: int = 64
+    chunks: List[str] = field(init=False)
+    text: str = field(init=False)
+    _sources: List[Tuple[str, int]] = field(init=False, repr=False)
+    _ranges: Dict[str, range] = field(init=False, repr=False)
+
+    def __post_init__(self):
+        self.documents = [(str(n), str(t)) for n, t in self.documents]
+        if not self.documents:
+            raise ValueError("a corpus needs at least one document")
+        names = [n for n, _ in self.documents]
+        if len(set(names)) != len(names) or any(not n.strip() for n in names):
+            raise ValueError("document names must be unique and non-empty")
+        self.chunks, self._sources, self._ranges = [], [], {}
+        for name, text in self.documents:
+            parts = Document(text, self.chunk_size, self.overlap).chunks
+            self._ranges[name] = range(len(self.chunks), len(self.chunks) + len(parts))
+            self._sources += [(name, j) for j in range(len(parts))]
+            self.chunks += parts
+        self.text = "\n\n".join(t for _, t in self.documents)
+
+    @property
+    def names(self) -> List[str]:
+        return [n for n, _ in self.documents]
+
+    def source(self, chunk_id: int) -> Tuple[str, int]:
+        """``(document name, local chunk id)`` of a global chunk id."""
+        return self._sources[chunk_id]
+
+    def chunk_ids(self, name: str) -> range:
+        """Global ids of one document's chunks (KeyError for an unknown name)."""
+        return self._ranges[name]
+
+
+AnyDoc = Union[Document, Corpus]
+
+
+def chunk_source(doc: AnyDoc, chunk_id: int) -> Tuple[Optional[str], int]:
+    """``(document name, local id)`` for a corpus chunk; ``(None, chunk_id)`` for a single document."""
+    return doc.source(chunk_id) if isinstance(doc, Corpus) else (None, chunk_id)
 
 
 @dataclass
@@ -41,9 +96,12 @@ class Toolbox:
 
     ``search_doc`` is offered only with a ``retriever``, described the way that retriever
     matches (keywords, meaning or both), so the model is never told about a tool that cannot work.
+    Over a :class:`Corpus` every shown chunk is labelled with its document, ``search_doc`` and
+    ``grep`` take an optional ``doc`` name to search one document only, and a ``list_docs``
+    tool lists the documents with their chunk-id ranges.
     """
 
-    def __init__(self, doc: Document, retriever: Optional[Retriever] = None, max_chars: int = 3000):
+    def __init__(self, doc: AnyDoc, retriever: Optional[Retriever] = None, max_chars: int = 3000):
         self.doc = doc
         self.retriever = retriever
         self.max_chars = max_chars
@@ -61,27 +119,61 @@ class Toolbox:
     def _show(self, ids: List[int]) -> str:
         """Render chunks for the model, truncating each one separately so every shown chunk is visible."""
         self.seen.update(ids)
-        return "\n\n".join(f"[chunk {i}] {self.doc.chunks[i][: self.max_chars]}" for i in ids)
+        return "\n\n".join(f"[{self._label(i)}] {self.doc.chunks[i][: self.max_chars]}" for i in ids)
+
+    def _label(self, i: int) -> str:
+        name, _ = chunk_source(self.doc, i)
+        return f"chunk {i}" if name is None else f"chunk {i} | doc: {name}"
+
+    def _scope(self, doc: Optional[str]) -> Union[range, str]:
+        """Chunk ids a ``doc`` filter allows (all chunks when None), or an error for the model."""
+        if doc is None or doc == "":
+            return range(len(self.doc.chunks))
+        if not isinstance(self.doc, Corpus):
+            return "error: there is only one document; omit doc"
+        try:
+            return self.doc.chunk_ids(str(doc))
+        except KeyError:
+            return f"error: unknown doc {str(doc)!r}; available: {', '.join(self.doc.names)}"
 
     def shown(self) -> List[str]:
         """The text of every chunk shown since the last reset, truncated exactly as the model saw it."""
         return [self.doc.chunks[i][: self.max_chars] for i in sorted(self.seen)]
 
     # -- tools ---------------------------------------------------------------
-    def search_doc(self, query: str, k: int = 3) -> str:
+    def search_doc(self, query: str, k: int = 3, doc: Optional[str] = None) -> str:
         if self.retriever is None:
             return "error: search_doc unavailable; use grep"
-        ids = sorted(i for i, _ in self.retriever.search(str(query), top_k=max(int(k), 0)))
-        return self._show(ids) or "no results"
+        scope = self._scope(doc)
+        if isinstance(scope, str):
+            return scope
+        k = max(int(k), 0)
+        if len(scope) == len(self.doc.chunks):
+            hits = [i for i, _ in self.retriever.search(str(query), top_k=k)]
+        else:  # rank everything, keep the best k inside the chosen document
+            hits = [i for i, _ in self.retriever.search(str(query), top_k=len(self.doc.chunks)) if i in scope][:k]
+        return self._show(sorted(hits)) or "no results"
 
-    def grep(self, pattern: str, k: int = 3) -> str:
+    def grep(self, pattern: str, k: int = 3, doc: Optional[str] = None) -> str:
         pattern = str(pattern)
+        scope = self._scope(doc)
+        if isinstance(scope, str):
+            return scope
         try:
             rx = re.compile(pattern, re.IGNORECASE)
         except re.error:
             rx = re.compile(re.escape(pattern), re.IGNORECASE)
-        ids = [i for i, c in enumerate(self.doc.chunks) if rx.search(c)][: max(int(k), 0)]
+        ids = [i for i in scope if rx.search(self.doc.chunks[i])][: max(int(k), 0)]
         return self._show(ids) if ids else f"no matches for {pattern!r}"
+
+    def list_docs(self) -> str:
+        if not isinstance(self.doc, Corpus):
+            return "one document, chunks 0.." + str(len(self.doc.chunks) - 1)
+        lines = []
+        for name in self.doc.names:
+            ids = self.doc.chunk_ids(name)
+            lines.append(f"- {name}: chunks {ids.start}..{ids.stop - 1}")
+        return "\n".join(lines)
 
     def read_section(self, chunk_id: int) -> str:
         i = int(chunk_id)
@@ -96,13 +188,18 @@ class Toolbox:
             return f"error: {e}"
 
     def _build(self) -> List[Tool]:
+        multi = isinstance(self.doc, Corpus)
+        doc_arg = {"doc": "str=all documents"} if multi else {}
+        scoped = "; doc limits it to one document by name" if multi else ""
         search = [] if self.retriever is None else [
-            Tool("search_doc", f"{self.retriever.description}; returns the k most relevant chunks",
-                 {"query": "str", "k": "int=3"}, self.search_doc),
+            Tool("search_doc", f"{self.retriever.description}; returns the k most relevant chunks{scoped}",
+                 {"query": "str", "k": "int=3", **doc_arg}, self.search_doc),
         ]
-        return search + [
-            Tool("grep", "case-insensitive regex/keyword search; returns first k matching chunks",
-                 {"pattern": "str", "k": "int=3"}, self.grep),
+        listing = [Tool("list_docs", "list the documents and the chunk ids each one spans", {}, self.list_docs)
+                   ] if multi else []
+        return listing + search + [
+            Tool("grep", f"case-insensitive regex/keyword search; returns first k matching chunks{scoped}",
+                 {"pattern": "str", "k": "int=3", **doc_arg}, self.grep),
             Tool("read_section", f"read one chunk by id (0..{len(self.doc.chunks) - 1}), e.g. a neighbour of a hit",
                  {"chunk_id": "int"}, self.read_section),
             Tool("calculator", "evaluate arithmetic like '(47*2)+3.5'",
