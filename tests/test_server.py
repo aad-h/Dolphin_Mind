@@ -243,3 +243,76 @@ def test_react_on_step_callback():
     seen = []
     res = ReActAgent(ScriptedLLM(_replies(cid)), Toolbox(Document(BOOK))).run("q", on_step=seen.append)
     assert [s.tool for s in seen] == ["grep", None] and seen == res.steps
+
+
+MEMO = "The quarterly memo is short. The vault code of the archive is 5531. Nothing else changed."
+
+
+def _corpus_replies(cid):
+    return [
+        json.dumps({"thought": "docs?", "tool": "list_docs", "args": {}}),
+        json.dumps({"thought": "scope", "tool": "grep", "args": {"pattern": "vault code", "doc": "memo.txt"}}),
+        json.dumps({"thought": "found", "answer": "5531", "citations": [cid]}),
+    ]
+
+
+def test_ask_over_several_documents_cites_their_names():
+    book_chunks = len(Document(BOOK).chunks)
+    client, _ = _client(_corpus_replies(book_chunks))  # the memo is one chunk, right after the book
+    book_id = client.post("/docs", json={"text": BOOK, "name": "book.txt"}).json()["doc_id"]
+    memo = client.post("/docs", json={"text": MEMO, "name": "memo.txt"}).json()
+    assert memo["name"] == "memo.txt"
+    r = client.post("/ask", json={"question": "archive code?", "doc_ids": [book_id, memo["doc_id"]]})
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["answer"] == "5531"
+    assert data["citations"] == [{"chunk_id": book_chunks, "text": MEMO, "doc": "memo.txt", "doc_chunk_id": 0}]
+    assert "- memo.txt: chunks" in data["steps"][0]["observation"]
+    # the corpus is cached under its own id, so chunk lookup and /docs work on it
+    corpus_id = data["doc_id"]
+    assert corpus_id not in (book_id, memo["doc_id"])
+    info = client.get(f"/docs/{corpus_id}").json()
+    assert info["n_chunks"] == book_chunks + 1
+    assert info["documents"] == [
+        {"doc_id": book_id, "name": "book.txt", "first_chunk": 0, "last_chunk": book_chunks - 1},
+        {"doc_id": memo["doc_id"], "name": "memo.txt", "first_chunk": book_chunks, "last_chunk": book_chunks},
+    ]
+    assert client.get(f"/docs/{corpus_id}/chunks/{book_chunks}").json()["text"] == MEMO
+
+
+def test_corpus_request_validation():
+    client, _ = _client()
+    a = client.post("/docs", json={"text": BOOK}).json()["doc_id"]
+    b = client.post("/docs", json={"text": MEMO, "chunk_size": 64, "overlap": 8}).json()["doc_id"]
+    c = client.post("/docs", json={"text": MEMO}).json()["doc_id"]
+    ask = lambda **kw: client.post("/ask", json={"question": "q", **kw})  # noqa: E731
+    assert ask(doc_ids=[a, "missing"]).status_code == 404
+    assert ask(doc_ids=[a, a]).status_code == 422
+    assert "share chunk_size" in ask(doc_ids=[a, b]).json()["detail"]
+    assert ask(doc_ids=[]).status_code == 422
+    assert ask(doc_id=a, doc_ids=[a, c]).status_code == 422
+    assert client.get("/ask/stream", params={"question": "q"}).status_code == 422
+
+
+def test_unnamed_corpus_documents_fall_back_to_doc_ids():
+    store = DocStore()
+    a, b = store.add(BOOK), store.add(MEMO, name="  ")
+    assert b.name is None
+    assert store.add(MEMO, name="memo.txt").name == "memo.txt"  # named on a later upload
+    corpus = store.combine([a.doc_id, b.doc_id])
+    assert corpus.doc.names == [a.doc_id, "memo.txt"]
+    assert store.combine([a.doc_id, b.doc_id]) is corpus  # cached
+    assert store.combine([b.doc_id, a.doc_id]).doc_id != corpus.doc_id  # order fixes numbering
+
+
+def test_stream_over_several_documents():
+    book_chunks = len(Document(BOOK).chunks)
+    client, _ = _client(_corpus_replies(book_chunks))
+    ids = [client.post("/docs", json={"text": t, "name": n}).json()["doc_id"]
+           for t, n in ((BOOK, "book.txt"), (MEMO, "memo.txt"))]
+    r = client.get("/ask/stream", params={"question": "archive code?", "doc_ids": ids})
+    assert r.status_code == 200
+    events = _events(r.text)
+    assert events[0][0] == "start" and events[0][1]["doc_id"].startswith("c")
+    assert [e for e, _ in events] == ["start", "step", "step", "answer"]
+    assert events[-1][1]["citations"][0]["doc"] == "memo.txt"

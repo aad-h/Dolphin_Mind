@@ -87,7 +87,7 @@ wiring, docs/tests for a real gap); no filler commits.
 - [x] 16. Error analysis: classify each wrong answer (retrieval miss, evidence seen but wrong answer, wrong abstention, hallucinated citation, backend error) from the eval rows; breakdown table per system
 - [x] 17. Charts from eval and ablation CSVs (accuracy vs tokens, accuracy by question type), with matplotlib as an optional dependency
 - [x] 18. Harder synthetic questions: 3-hop chains, distractor facts about similar entities, count/aggregate over many mentions; difficulty recorded in metadata and reported per level in the eval summary
-- [ ] 19. Multi-document support: a `Corpus` of documents with per-document citations, searchable from the toolbox, CLI and `/ask`
+- [x] 19. Multi-document support: a `Corpus` of documents with per-document citations, searchable from the toolbox, CLI and `/ask`
 - [ ] 20. Document loaders for Markdown, HTML and PDF (optional dependency) with section titles and page numbers kept for citations
 - [ ] 21. Persistent indexes: save/load chunks and embeddings on disk, content-addressed, reused by the CLI and the HTTP service
 - [ ] 22. Conversation support: follow-up questions rewritten into standalone ones using session history; `/ask` session ids and web UI thread view

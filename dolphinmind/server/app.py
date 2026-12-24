@@ -3,10 +3,12 @@
 Endpoints
   GET  /                            single-page web UI (static HTML/JS, no build step)
   GET  /health                      liveness + number of cached documents
-  POST /docs                        upload text -> ``doc_id`` (content-addressed, cached in memory)
-  GET  /docs/{doc_id}               chunk count and chunking parameters
+  POST /docs                        upload text (optional ``name``) -> ``doc_id`` (content-addressed,
+                                    cached in memory)
+  GET  /docs/{doc_id}               chunk count and chunking parameters (corpora: member documents)
   GET  /docs/{doc_id}/chunks/{i}    one chunk's text (for highlighting citations)
-  POST /ask                         run the ReAct agent, return answer + citations + steps
+  POST /ask                         run the ReAct agent, return answer + citations + steps; with
+                                    ``doc_ids`` it searches several uploaded documents as one corpus
   GET  /ask/stream                  same, as Server-Sent Events: one ``step`` event per tool
                                     call, then ``answer`` (or ``error``)
   GET  /traces                      recent traces (span trees) when tracing is on
@@ -30,7 +32,7 @@ import json
 import queue
 import threading
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Iterator, List, Optional
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, StreamingResponse
@@ -45,11 +47,13 @@ from .cache import ResponseCache, response_key
 from .store import DocStore, StoredDoc
 
 MAX_STEPS_LIMIT = 20
+MAX_CORPUS_DOCS = 32
 STATIC_DIR = Path(__file__).parent / "static"
 
 
 class DocIn(BaseModel):
     text: str = Field(min_length=1, description="UTF-8 document text")
+    name: Optional[str] = Field(None, max_length=200, description="display name, used in corpus citations")
     chunk_size: int = Field(256, ge=16, le=4096, description="words per chunk")
     overlap: int = Field(64, ge=0, description="overlapping words between chunks")
 
@@ -65,13 +69,15 @@ class DocIn(BaseModel):
 class AskIn(BaseModel):
     question: str = Field(min_length=1)
     doc_id: Optional[str] = Field(None, description="id from POST /docs")
+    doc_ids: Optional[List[str]] = Field(None, min_length=1, max_length=MAX_CORPUS_DOCS,
+                                         description="several ids from POST /docs, searched as one corpus")
     text: Optional[str] = Field(None, description="inline document (uploaded and cached on the fly)")
     max_steps: int = Field(6, ge=1, le=MAX_STEPS_LIMIT)
 
     @model_validator(mode="after")
     def _one_source(self) -> "AskIn":
-        if (self.doc_id is None) == (self.text is None):
-            raise ValueError("give exactly one of doc_id or text")
+        if sum(x is not None for x in (self.doc_id, self.doc_ids, self.text)) != 1:
+            raise ValueError("give exactly one of doc_id, doc_ids or text")
         return self
 
 
@@ -102,10 +108,21 @@ def create_app(
     app.state.cache = cache
     app.state.tracer = tracer
 
-    def add_doc(text: str, chunk_size: int = 256, overlap: int = 64) -> StoredDoc:
+    def add_doc(text: str, chunk_size: int = 256, overlap: int = 64, name: Optional[str] = None) -> StoredDoc:
         if len(text) > max_doc_chars:
             raise HTTPException(413, f"document longer than {max_doc_chars} characters")
-        return docs.add(text, chunk_size, overlap)
+        return docs.add(text, chunk_size, overlap, name=name)
+
+    def get_corpus(doc_ids: List[str]) -> StoredDoc:
+        """One cached document as itself, several as a corpus (404 unknown id, 422 bad combination)."""
+        if len(doc_ids) == 1:
+            return get_doc(doc_ids[0])
+        try:
+            return docs.combine(doc_ids)
+        except KeyError as e:
+            raise HTTPException(404, f"unknown doc_id {e.args[0]!r}; upload it with POST /docs") from e
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from e
 
     def get_doc(doc_id: str) -> StoredDoc:
         stored = docs.get(doc_id)
@@ -191,7 +208,7 @@ def create_app(
 
     @app.post("/docs")
     def upload(body: DocIn) -> dict:
-        return add_doc(body.text, body.chunk_size, body.overlap).info()
+        return add_doc(body.text, body.chunk_size, body.overlap, body.name).info()
 
     @app.get("/docs/{doc_id}")
     def doc_info(doc_id: str) -> dict:
@@ -206,7 +223,10 @@ def create_app(
 
     @app.post("/ask")
     def ask(body: AskIn) -> dict:
-        stored = get_doc(body.doc_id) if body.doc_id is not None else add_doc(body.text or "")
+        if body.doc_ids is not None:
+            stored = get_corpus(body.doc_ids)
+        else:
+            stored = get_doc(body.doc_id) if body.doc_id is not None else add_doc(body.text or "")
         try:
             return run_agent(stored, body.question, body.max_steps)
         except (LLMError, RuntimeError) as e:
@@ -214,11 +234,17 @@ def create_app(
 
     @app.get("/ask/stream")
     def ask_stream(
-        doc_id: str,
+        doc_id: Optional[str] = None,
+        doc_ids: Optional[List[str]] = Query(None, description="repeat to search several documents"),
         question: str = Query(min_length=1),
         max_steps: int = Query(6, ge=1, le=MAX_STEPS_LIMIT),
     ) -> StreamingResponse:
-        stored = get_doc(doc_id)  # 404 before the stream starts
+        if (doc_id is None) == (not doc_ids):
+            raise HTTPException(422, "give exactly one of doc_id or doc_ids")
+        if doc_ids and len(doc_ids) > MAX_CORPUS_DOCS:
+            raise HTTPException(422, f"at most {MAX_CORPUS_DOCS} doc_ids")
+        stored = get_doc(doc_id) if doc_id is not None else get_corpus(doc_ids or [])  # errors before streaming
+        doc_id = stored.doc_id
         events: "queue.Queue[Optional[str]]" = queue.Queue()
 
         def worker() -> None:

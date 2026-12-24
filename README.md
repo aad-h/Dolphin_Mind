@@ -223,12 +223,19 @@ highlighted. It is one static HTML file with no build step or external assets.
 | Endpoint | Behaviour |
 |----------|-----------|
 | `GET /` | single-page web UI (upload, ask, live steps, clickable citations) |
-| `POST /docs` | `{text, chunk_size?, overlap?}` → `doc_id`; content-addressed, so re-uploading the same text is free. Kept in an in-memory LRU cache (`--max-docs`, default 32) |
+| `POST /docs` | `{text, name?, chunk_size?, overlap?}` → `doc_id`; content-addressed, so re-uploading the same text is free. Kept in an in-memory LRU cache (`--max-docs`, default 32) |
 | `GET /docs/{id}`, `GET /docs/{id}/chunks/{i}` | chunk count and search method (`"search": "bm25"` or `"hybrid"`) / one chunk's text (for highlighting citations) |
-| `POST /ask` | `{question, doc_id \| text, max_steps?}` → answer, citations with text, steps, token usage (same shape as the CLI's `--json`) |
-| `GET /ask/stream` | Server-Sent Events: `start`, one `step` per tool call as it happens, then `answer` (or `error`) |
+| `POST /ask` | `{question, doc_id \| doc_ids \| text, max_steps?}` → answer, citations with text, steps, token usage (same shape as the CLI's `--json`) |
+| `GET /ask/stream` | Server-Sent Events: `start`, one `step` per tool call as it happens, then `answer` (or `error`); `doc_id=...` or repeated `doc_ids=...` |
 | `GET /traces`, `GET /traces/{id}` | recent span trees / one trace (with `--trace`) |
 | `GET /health` | liveness, cached document count, response-cache stats |
+
+**Several documents.** Upload each with a `name`, then ask with `"doc_ids": [id1, id2]`: the
+documents are searched as one corpus (same tools and labels as the CLI's repeated `--doc`),
+each citation carries `doc` and `doc_chunk_id`, and the answer's `doc_id` is the corpus,
+cached like any document so `GET /docs/{id}` lists its members with their chunk ranges and
+`/docs/{id}/chunks/{i}` reads its chunks. Members must share chunking; their order fixes
+the chunk numbering.
 
 Each question gets a fresh LLM client and toolbox, so citations and token usage never
 leak between requests; backend failures return HTTP 502. In code, `create_app(llm_factory=...)`
