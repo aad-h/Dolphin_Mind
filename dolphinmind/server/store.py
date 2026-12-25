@@ -6,9 +6,10 @@ import hashlib
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any, Callable, List, Optional, Sequence
+from typing import Any, Callable, List, Optional, Sequence, Union
 
 from ..agent.tools import AnyDoc, Corpus, Document
+from ..loaders import parse_document
 from ..retrieval import Retriever, SemanticRetriever, default_retriever
 
 
@@ -17,7 +18,8 @@ class StoredDoc:
     """A chunked document (or corpus) plus the prebuilt index behind ``search_doc``.
 
     ``name`` is the display name given at upload (shown to the agent when the document is
-    part of a corpus); ``members`` lists the doc_ids a corpus was combined from.
+    part of a corpus); ``members`` lists the doc_ids a corpus was combined from; ``format``
+    is the loader used at upload (``text``, ``markdown``, ``html`` or ``pdf``).
     """
 
     doc_id: str
@@ -25,6 +27,7 @@ class StoredDoc:
     retriever: Retriever
     name: Optional[str] = None
     members: Optional[List[str]] = None
+    format: str = "text"
 
     def info(self) -> dict:
         out: dict = {
@@ -36,7 +39,11 @@ class StoredDoc:
             "overlap": self.doc.overlap,
             "search": self.retriever.name,  # "bm25" or "hybrid"
             "semantic": self.retriever.name == "hybrid",
+            "format": self.format,
         }
+        sections = self.doc.sections if isinstance(self.doc, Document) else None
+        if sections is not None:
+            out["sections"] = len(sections)
         if isinstance(self.doc, Corpus) and self.members is not None:
             out["documents"] = [
                 {"doc_id": member, "name": name, "first_chunk": ids.start, "last_chunk": ids.stop - 1}
@@ -45,11 +52,23 @@ class StoredDoc:
         return out
 
 
-def doc_key(text: str, chunk_size: int, overlap: int) -> str:
-    """Stable id: the same text with the same chunking always maps to the same document."""
-    h = hashlib.sha256(f"{chunk_size}:{overlap}:".encode("utf-8"))
-    h.update(text.encode("utf-8"))
+def doc_key(content: Union[str, bytes], chunk_size: int, overlap: int, fmt: str = "text") -> str:
+    """Stable id: the same content, format and chunking always map to the same document.
+
+    Plain text keeps the ids it always had; other formats hash the format name too, so a
+    Markdown upload and the same characters uploaded as text are different documents.
+    """
+    prefix = f"{chunk_size}:{overlap}:" + ("" if fmt == "text" else f"{fmt}:")
+    h = hashlib.sha256(prefix.encode("utf-8"))
+    h.update(content.encode("utf-8") if isinstance(content, str) else content)
     return h.hexdigest()[:16]
+
+
+def _content(doc: AnyDoc) -> Union[str, List]:
+    """What a corpus member is rebuilt from: its loader sections when it has any, else its text."""
+    if isinstance(doc, Document) and doc.sections is not None:
+        return doc.sections
+    return doc.text
 
 
 class DocStore:
@@ -73,12 +92,16 @@ class DocStore:
     def __len__(self) -> int:
         return len(self._docs)
 
-    def add(self, text: str, chunk_size: int = 256, overlap: int = 64, name: Optional[str] = None) -> StoredDoc:
-        """Chunk (and index) ``text`` unless an identical document is already cached.
+    def add(self, text: Union[str, bytes], chunk_size: int = 256, overlap: int = 64, name: Optional[str] = None,
+            fmt: str = "text") -> StoredDoc:
+        """Load, chunk (and index) a document unless an identical one is already cached.
 
-        A ``name`` is kept for an entry that has none yet (ids depend on the text only).
+        ``fmt`` selects the loader (see :mod:`dolphinmind.loaders`); ``text`` must be bytes for
+        ``pdf``. A ``name`` is kept for an entry that has none yet (ids depend on the content
+        only). Raises ValueError for content the loader cannot read or that holds no text,
+        ImportError when PDF support (pypdf) is missing.
         """
-        key = doc_key(text, chunk_size, overlap)
+        key = doc_key(text, chunk_size, overlap, fmt)
         name = (name or "").strip() or None
         with self._lock:
             if key in self._docs:
@@ -88,8 +111,16 @@ class DocStore:
                     hit.name = name
                 return hit
         # chunk / embed outside the lock: it can be slow for long books
-        doc = Document(text, chunk_size=chunk_size, overlap=overlap)
-        return self._insert(StoredDoc(key, doc, self._retriever().build(doc.chunks), name=name))
+        if fmt == "text":
+            if not isinstance(text, str):
+                text = text.decode("utf-8")
+            doc = Document(text, chunk_size=chunk_size, overlap=overlap)
+        else:
+            sections = parse_document(text, fmt)
+            if not any(sec.text.strip() for sec in sections):
+                raise ValueError(f"no text found in the {fmt} document")
+            doc = Document.from_sections(sections, chunk_size=chunk_size, overlap=overlap)
+        return self._insert(StoredDoc(key, doc, self._retriever().build(doc.chunks), name=name, format=fmt))
 
     def combine(self, doc_ids: Sequence[str]) -> StoredDoc:
         """A corpus over cached documents, searched and cited as one; cached under its own id.
@@ -117,7 +148,7 @@ class DocStore:
         labels = [m.name or m.doc_id for m in members]
         names = [lab if labels.count(lab) == 1 else f"{lab} ({m.doc_id})" for lab, m in zip(labels, members)]
         first = members[0].doc
-        corpus = Corpus([(n, m.doc.text) for n, m in zip(names, members)], first.chunk_size, first.overlap)
+        corpus = Corpus([(n, _content(m.doc)) for n, m in zip(names, members)], first.chunk_size, first.overlap)
         return self._insert(StoredDoc(key, corpus, self._retriever().build(corpus.chunks), members=ids))
 
     def _retriever(self) -> Retriever:

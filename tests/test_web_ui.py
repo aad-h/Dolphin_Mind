@@ -135,3 +135,45 @@ def test_browser_reports_backend_error(browser_page):
         assert "model backend error" in page.text_content("#ask-status")
         assert page.is_enabled("#ask") and page.is_hidden("#answer-box")
     assert errors == []
+
+
+GUIDE_MD = "# Guide\n\nWelcome aboard.\n\n## Vault\nThe vault code of the archive is 5531.\n"
+
+
+def test_browser_markdown_upload_shows_sections(browser_page, tmp_path):
+    page, errors = browser_page
+    replies = [json.dumps({"thought": "t", "tool": "grep", "args": {"pattern": "vault code"}}),
+               json.dumps({"thought": "t", "answer": "5531", "citations": [1]})]
+    md = tmp_path / "guide.md"
+    md.write_text(GUIDE_MD, encoding="utf-8")
+    with _serve(create_app(llm_factory=lambda: ScriptedLLM(replies))) as url:
+        page.goto(url)
+        page.set_input_files("#file", str(md))
+        page.wait_for_function("document.getElementById('text').value.includes('5531')")
+        assert page.input_value("#format") == "markdown"
+        page.click("#upload")
+        page.wait_for_selector("#doc-status.ok")
+        assert "2 sections" in page.text_content("#doc-status")
+        page.fill("#question", "vault code?")
+        page.click("#ask")
+        page.wait_for_selector("#ask-status.ok")
+        assert page.text_content("#steps .chip") == "chunk 1 | Guide > Vault"  # labelled marker is a chip
+        page.wait_for_selector("#chunk mark")
+        assert page.text_content("#chunk-title") == "Chunk 1 · Guide > Vault"
+    assert errors == []
+
+
+def test_browser_pdf_upload(browser_page, tmp_path, tiny_pdf):
+    pytest.importorskip("pypdf")
+    page, errors = browser_page
+    pdf = tmp_path / "log.pdf"
+    pdf.write_bytes(tiny_pdf(["Cover page.", "The vault code is 4417."]))
+    with _serve(create_app(llm_factory=lambda: ScriptedLLM([]))) as url:
+        page.goto(url)
+        page.set_input_files("#file", str(pdf))
+        page.wait_for_function("document.getElementById('text').placeholder.startsWith('PDF ready')")
+        assert page.input_value("#format") == "pdf"
+        page.click("#upload")
+        page.wait_for_selector("#doc-status.ok")
+        assert "2 chunks, 2 pages" in page.text_content("#doc-status")
+    assert errors == []

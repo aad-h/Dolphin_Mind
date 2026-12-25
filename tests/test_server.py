@@ -316,3 +316,64 @@ def test_stream_over_several_documents():
     assert events[0][0] == "start" and events[0][1]["doc_id"].startswith("c")
     assert [e for e, _ in events] == ["start", "step", "step", "answer"]
     assert events[-1][1]["citations"][0]["doc"] == "memo.txt"
+
+
+GUIDE_MD = "# Guide\n\nWelcome.\n\n## Vault\nThe vault code of the archive is 5531.\n"
+
+
+def test_markdown_upload_keeps_sections_in_chunks_and_citations():
+    store = DocStore()
+    cid = store.add(GUIDE_MD, fmt="markdown").doc.chunks.index("Vault\nThe vault code of the archive is 5531.")
+    replies = [json.dumps({"thought": "t", "tool": "grep", "args": {"pattern": "vault code"}}),
+               json.dumps({"thought": "t", "answer": "5531", "citations": [cid]})]
+    client, _ = _client(replies, store=store)
+    info = client.post("/docs", json={"text": GUIDE_MD, "format": "markdown", "name": "guide.md"}).json()
+    assert info["format"] == "markdown" and info["sections"] == 2
+    assert info["doc_id"] == doc_key(GUIDE_MD, 256, 64, "markdown") != doc_key(GUIDE_MD, 256, 64)
+    plain = client.post("/docs", json={"text": GUIDE_MD}).json()
+    assert plain["format"] == "text" and "sections" not in plain and plain["doc_id"] == doc_key(GUIDE_MD, 256, 64)
+    chunk = client.get(f"/docs/{info['doc_id']}/chunks/{cid}").json()
+    assert chunk["section"] == "Guide > Vault" and "page" not in chunk
+    data = client.post("/ask", json={"question": "vault code?", "doc_id": info["doc_id"]}).json()
+    assert data["answer"] == "5531" and data["citations"][0]["section"] == "Guide > Vault"
+    assert "[chunk 1 | Guide > Vault]" in data["steps"][0]["observation"]
+
+
+def test_corpus_keeps_member_sections():
+    client, _ = _client([])
+    md = client.post("/docs", json={"text": GUIDE_MD, "format": "markdown", "name": "guide.md"}).json()["doc_id"]
+    txt = client.post("/docs", json={"text": "Plain notes. Nothing else.", "name": "notes.txt"}).json()["doc_id"]
+    corpus = client.app.state.store.combine([txt, md])
+    assert corpus.doc.locations == [(None, None), ("Guide", None), ("Guide > Vault", None)]
+    assert client.get(f"/docs/{corpus.doc_id}/chunks/2").json()["section"] == "Guide > Vault"
+
+
+def test_pdf_upload_as_base64(tiny_pdf):
+    pytest.importorskip("pypdf")
+    import base64
+
+    client, _ = _client([])
+    pdf = base64.b64encode(tiny_pdf(["Cover page.", "The vault code is 4417."])).decode()
+    info = client.post("/docs", json={"pdf_base64": pdf, "name": "log.pdf"}).json()
+    assert info["format"] == "pdf" and info["sections"] == 2 and info["n_chunks"] == 2
+    assert client.get(f"/docs/{info['doc_id']}/chunks/1").json() == {
+        "doc_id": info["doc_id"], "chunk_id": 1, "text": "The vault code is 4417.", "page": 2}
+
+
+def test_upload_format_validation():
+    import base64
+
+    client, _ = _client([])
+    assert client.post("/docs", json={"text": "x", "format": "pdf"}).status_code == 422
+    assert client.post("/docs", json={"pdf_base64": "QQ==", "format": "markdown"}).status_code == 422
+    assert client.post("/docs", json={"text": "x", "pdf_base64": "QQ=="}).status_code == 422
+    assert client.post("/docs", json={}).status_code == 422
+    assert client.post("/docs", json={"text": "x", "format": "docx"}).status_code == 422
+    r = client.post("/docs", json={"pdf_base64": "not base64!"})
+    assert r.status_code == 422 and "base64" in r.json()["detail"]
+    r = client.post("/docs", json={"pdf_base64": base64.b64encode(b"junk").decode()})
+    assert r.status_code in (422, 501)  # unreadable PDF, or pypdf not installed
+    r = client.post("/docs", json={"text": "<!-- only a comment -->", "format": "markdown"})
+    assert r.status_code == 422 and "no text" in r.json()["detail"]
+    small, _ = _client([], max_doc_chars=10)
+    assert small.post("/docs", json={"pdf_base64": base64.b64encode(b"x" * 40).decode()}).status_code == 413

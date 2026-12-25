@@ -28,6 +28,6 @@ jobs:
           cache: pip
           cache-dependency-path: requirements-server.txt
       # no torch / GPU stack: tests use scripted models, fake embedders and mocked HTTP;
-      # matplotlib and pypdf (optional at runtime) so chart and PDF-loader tests run for real
-      - run: pip install -r requirements-server.txt "faiss-cpu>=1.7.4" "matplotlib>=3.7.0" "pypdf>=4.0.0" "pytest>=7.0.0"
+      # matplotlib (optional at runtime) so the chart tests draw real images; pypdf comes with the server deps
+      - run: pip install -r requirements-server.txt "faiss-cpu>=1.7.4" "matplotlib>=3.7.0" "pytest>=7.0.0"
       - run: python -m pytest -q -rs tests

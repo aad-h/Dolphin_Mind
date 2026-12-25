@@ -3,8 +3,8 @@
 Endpoints
   GET  /                            single-page web UI (static HTML/JS, no build step)
   GET  /health                      liveness + number of cached documents
-  POST /docs                        upload text (optional ``name``) -> ``doc_id`` (content-addressed,
-                                    cached in memory)
+  POST /docs                        upload text (optional ``name``, ``format`` markdown/html) or a
+                                    base64 PDF -> ``doc_id`` (content-addressed, cached in memory)
   GET  /docs/{doc_id}               chunk count and chunking parameters (corpora: member documents)
   GET  /docs/{doc_id}/chunks/{i}    one chunk's text (for highlighting citations)
   POST /ask                         run the ReAct agent, return answer + citations + steps; with
@@ -28,11 +28,13 @@ over HTTP.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import queue
 import threading
 from pathlib import Path
-from typing import Any, Callable, Iterator, List, Optional
+from typing import Any, Callable, Iterator, List, Literal, Optional, Union
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, StreamingResponse
@@ -41,7 +43,7 @@ from pydantic import BaseModel, Field, model_validator
 from ..agent.cli import result_to_dict, step_to_dict
 from ..agent.llm import LLM, LLMError, OpenAICompatLLM
 from ..agent.react import AgentResult, ReActAgent, Step
-from ..agent.tools import Toolbox
+from ..agent.tools import Toolbox, chunk_location
 from ..agent.tracing import Tracer, maybe_span
 from .cache import ResponseCache, response_key
 from .store import DocStore, StoredDoc
@@ -52,14 +54,25 @@ STATIC_DIR = Path(__file__).parent / "static"
 
 
 class DocIn(BaseModel):
-    text: str = Field(min_length=1, description="UTF-8 document text")
+    text: Optional[str] = Field(None, description="UTF-8 document text (plain, Markdown or HTML)")
+    pdf_base64: Optional[str] = Field(None, description="a PDF file, base64-encoded (needs pypdf on the server)")
+    format: Literal["text", "markdown", "html", "pdf"] = Field(
+        "text", description="loader: markdown / html split at headings, pdf by page; citations name them")
     name: Optional[str] = Field(None, max_length=200, description="display name, used in corpus citations")
     chunk_size: int = Field(256, ge=16, le=4096, description="words per chunk")
     overlap: int = Field(64, ge=0, description="overlapping words between chunks")
 
     @model_validator(mode="after")
     def _check(self) -> "DocIn":
-        if not self.text.strip():
+        if (self.text is None) == (self.pdf_base64 is None):
+            raise ValueError("give exactly one of text or pdf_base64")
+        if self.pdf_base64 is not None:
+            if self.format not in ("text", "pdf"):
+                raise ValueError("pdf_base64 is always read as pdf")
+            self.format = "pdf"
+        elif self.format == "pdf":
+            raise ValueError("send PDFs as pdf_base64")
+        elif not (self.text or "").strip():
             raise ValueError("text is empty")
         if self.overlap >= self.chunk_size:
             raise ValueError("overlap must be smaller than chunk_size")
@@ -108,10 +121,17 @@ def create_app(
     app.state.cache = cache
     app.state.tracer = tracer
 
-    def add_doc(text: str, chunk_size: int = 256, overlap: int = 64, name: Optional[str] = None) -> StoredDoc:
+    def add_doc(text: Union[str, bytes], chunk_size: int = 256, overlap: int = 64, name: Optional[str] = None,
+                fmt: str = "text") -> StoredDoc:
         if len(text) > max_doc_chars:
-            raise HTTPException(413, f"document longer than {max_doc_chars} characters")
-        return docs.add(text, chunk_size, overlap, name=name)
+            raise HTTPException(413, f"document longer than {max_doc_chars} "
+                                     + ("bytes" if isinstance(text, bytes) else "characters"))
+        try:
+            return docs.add(text, chunk_size, overlap, name=name, fmt=fmt)
+        except ImportError as e:  # pypdf not installed on the server
+            raise HTTPException(501, str(e)) from e
+        except ValueError as e:  # unreadable PDF, no text after loading
+            raise HTTPException(422, str(e)) from e
 
     def get_corpus(doc_ids: List[str]) -> StoredDoc:
         """One cached document as itself, several as a corpus (404 unknown id, 422 bad combination)."""
@@ -208,7 +228,17 @@ def create_app(
 
     @app.post("/docs")
     def upload(body: DocIn) -> dict:
-        return add_doc(body.text, body.chunk_size, body.overlap, body.name).info()
+        content: Union[str, bytes]
+        if body.pdf_base64 is not None:
+            if len(body.pdf_base64) > max_doc_chars * 4 // 3 + 4:
+                raise HTTPException(413, f"document longer than {max_doc_chars} bytes")
+            try:
+                content = base64.b64decode(body.pdf_base64, validate=True)
+            except (binascii.Error, ValueError) as e:
+                raise HTTPException(422, f"pdf_base64 is not valid base64: {e}") from e
+        else:
+            content = body.text or ""
+        return add_doc(content, body.chunk_size, body.overlap, body.name, body.format).info()
 
     @app.get("/docs/{doc_id}")
     def doc_info(doc_id: str) -> dict:
@@ -219,7 +249,13 @@ def create_app(
         stored = get_doc(doc_id)
         if not 0 <= chunk_id < len(stored.doc.chunks):
             raise HTTPException(404, f"chunk_id must be in [0, {len(stored.doc.chunks) - 1}]")
-        return {"doc_id": doc_id, "chunk_id": chunk_id, "text": stored.doc.chunks[chunk_id]}
+        out = {"doc_id": doc_id, "chunk_id": chunk_id, "text": stored.doc.chunks[chunk_id]}
+        title, page = chunk_location(stored.doc, chunk_id)
+        if title is not None:
+            out["section"] = title
+        if page is not None:
+            out["page"] = page
+        return out
 
     @app.post("/ask")
     def ask(body: AskIn) -> dict:

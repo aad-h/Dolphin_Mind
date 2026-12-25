@@ -66,9 +66,13 @@
   <div>
     <section>
       <h2>1 · Document</h2>
-      <input type="file" id="file" accept=".txt,.md,text/plain">
+      <input type="file" id="file" accept=".txt,.md,.markdown,.html,.htm,.pdf,text/plain,text/markdown,text/html,application/pdf">
       <textarea id="text" placeholder="…or paste text here" style="margin-top:8px"></textarea>
       <div class="row">
+        <label class="muted">format <select id="format">
+          <option value="text">text</option><option value="markdown">Markdown</option>
+          <option value="html">HTML</option><option value="pdf">PDF</option>
+        </select></label>
         <label class="muted">chunk size <input type="number" id="chunk_size" value="256" min="16" max="4096" style="width:90px"></label>
         <label class="muted">overlap <input type="number" id="overlap" value="64" min="0" style="width:80px"></label>
         <button id="upload">Upload</button>
@@ -106,7 +110,8 @@
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
-const state = { docId: null, source: null, answer: "" };
+const state = { docId: null, source: null, answer: "", pdf: null };
+const FORMAT_BY_EXT = { md: "markdown", markdown: "markdown", html: "html", htm: "html", pdf: "pdf" };
 
 function setStatus(id, msg, kind) {
   const el = $(id);
@@ -122,26 +127,49 @@ async function errorText(r) {
   } catch (_) { return r.status + " " + r.statusText; }
 }
 
+// Base64 of a file's bytes, in slices so large PDFs do not overflow the argument list.
+async function toBase64(file) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
 $("file").addEventListener("change", async () => {
   const f = $("file").files[0];
-  if (f) $("text").value = await f.text();
+  if (!f) return;
+  const fmt = FORMAT_BY_EXT[f.name.split(".").pop().toLowerCase()] || "text";
+  $("format").value = fmt;
+  if (fmt === "pdf") {
+    state.pdf = await toBase64(f);
+    $("text").value = "";
+    $("text").placeholder = `PDF ready: ${f.name} (${f.size.toLocaleString()} bytes); text is extracted on upload`;
+  } else {
+    state.pdf = null;
+    $("text").value = await f.text();
+  }
 });
 
 $("upload").addEventListener("click", async () => {
   const text = $("text").value;
-  if (!text.trim()) return setStatus("doc-status", "Choose a file or paste some text first.", "err");
+  const fmt = $("format").value;
+  const source = fmt === "pdf" ? (state.pdf ? { pdf_base64: state.pdf } : null)
+                               : (text.trim() ? { text, format: fmt } : null);
+  if (!source) return setStatus("doc-status", fmt === "pdf" ? "Choose a PDF file first."
+                                                            : "Choose a file or paste some text first.", "err");
   $("upload").disabled = true;
   setStatus("doc-status", "Uploading…");
   try {
     const r = await fetch("docs", {
       method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ text, chunk_size: +$("chunk_size").value, overlap: +$("overlap").value }),
+      body: JSON.stringify({ ...source, chunk_size: +$("chunk_size").value, overlap: +$("overlap").value }),
     });
     if (!r.ok) throw new Error(await errorText(r));
     const info = await r.json();
     state.docId = info.doc_id;
     $("ask").disabled = false;
-    setStatus("doc-status", `doc ${info.doc_id}: ${info.n_chunks} chunks, ${info.chars.toLocaleString()} chars` +
+    const secs = info.sections ? `, ${info.sections} ${info.format === "pdf" ? "pages" : "sections"}` : "";
+    setStatus("doc-status", `doc ${info.doc_id}: ${info.n_chunks} chunks${secs}, ${info.chars.toLocaleString()} chars` +
               (info.semantic ? ", semantic + keyword search" : ", keyword search"), "ok");
   } catch (e) {
     setStatus("doc-status", "Upload failed: " + e.message, "err");
@@ -150,21 +178,21 @@ $("upload").addEventListener("click", async () => {
   }
 });
 
-function chip(cid) {
+function chip(cid, label) {
   const b = document.createElement("span");
   b.className = "chip";
-  b.textContent = "chunk " + cid;
+  b.textContent = "chunk " + cid + (label ? " | " + label : "");
   b.dataset.chunk = cid;
   b.addEventListener("click", () => showChunk(cid));
   return b;
 }
 
-// Render an observation, turning "[chunk N]" markers into clickable chips.
+// Render an observation, turning "[chunk N]" / "[chunk N | doc: a.md | Intro, p. 2]" markers into clickable chips.
 function renderObservation(el, text) {
-  const re = /\[chunk (\d+)\]/g;
+  const re = /\[chunk (\d+)(?: \| ([^\]\n]*))?\]/g;
   let last = 0, m;
   while ((m = re.exec(text)) !== null) {
-    el.append(text.slice(last, m.index), chip(+m[1]));
+    el.append(text.slice(last, m.index), chip(+m[1], m[2]));
     last = re.lastIndex;
   }
   el.append(text.slice(last));
@@ -218,7 +246,10 @@ async function showChunk(cid) {
   try {
     const r = await fetch(`docs/${encodeURIComponent(state.docId)}/chunks/${cid}`);
     if (!r.ok) throw new Error(await errorText(r));
-    highlight($("chunk"), (await r.json()).text, state.answer);
+    const body = await r.json();
+    const where = [body.section, body.page != null ? "p. " + body.page : null].filter(Boolean).join(", ");
+    if (where) $("chunk-title").textContent = `Chunk ${cid} · ${where}`;
+    highlight($("chunk"), body.text, state.answer);
   } catch (e) {
     $("chunk").textContent = "Could not load chunk: " + e.message;
   }

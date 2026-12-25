@@ -225,7 +225,7 @@ curl -s localhost:8000/ask -H 'content-type: application/json' \
 curl -N 'localhost:8000/ask/stream?doc_id=2cde0372ff5c1625&question=Who+killed+the+count%3F'
 ```
 
-Open <http://localhost:8000/> for the web UI: upload a `.txt` file (or paste text),
+Open <http://localhost:8000/> for the web UI: upload a `.txt`, `.md`, `.html` or `.pdf` file (or paste text),
 ask a question, watch each tool call stream in as the agent makes it, and click a
 citation (or any `[chunk N]` in a tool observation) to read that chunk with the answer
 highlighted. It is one static HTML file with no build step or external assets.
@@ -233,12 +233,17 @@ highlighted. It is one static HTML file with no build step or external assets.
 | Endpoint | Behaviour |
 |----------|-----------|
 | `GET /` | single-page web UI (upload, ask, live steps, clickable citations) |
-| `POST /docs` | `{text, name?, chunk_size?, overlap?}` → `doc_id`; content-addressed, so re-uploading the same text is free. Kept in an in-memory LRU cache (`--max-docs`, default 32) |
-| `GET /docs/{id}`, `GET /docs/{id}/chunks/{i}` | chunk count and search method (`"search": "bm25"` or `"hybrid"`) / one chunk's text (for highlighting citations) |
+| `POST /docs` | `{text, format?, name?, chunk_size?, overlap?}` or `{pdf_base64, ...}` → `doc_id`; `format` is `text` (default), `markdown` or `html`. Content-addressed, so re-uploading the same document is free. Kept in an in-memory LRU cache (`--max-docs`, default 32) |
+| `GET /docs/{id}`, `GET /docs/{id}/chunks/{i}` | chunk count, format, section count and search method (`"search": "bm25"` or `"hybrid"`) / one chunk's text plus its `section` / `page` (for highlighting citations) |
 | `POST /ask` | `{question, doc_id \| doc_ids \| text, max_steps?}` → answer, citations with text, steps, token usage (same shape as the CLI's `--json`) |
 | `GET /ask/stream` | Server-Sent Events: `start`, one `step` per tool call as it happens, then `answer` (or `error`); `doc_id=...` or repeated `doc_ids=...` |
 | `GET /traces`, `GET /traces/{id}` | recent span trees / one trace (with `--trace`) |
 | `GET /health` | liveness, cached document count, response-cache stats |
+
+**Markdown, HTML and PDF uploads.** With `"format": "markdown"` or `"html"`, or a PDF sent
+as `pdf_base64`, the document is split at headings / pages (the same loaders as the CLI), the
+agent sees chunks labelled with their section and page, and every citation from `/ask`
+carries `section` / `page`. Unreadable PDFs and documents with no text are rejected with 422.
 
 **Several documents.** Upload each with a `name`, then ask with `"doc_ids": [id1, id2]`: the
 documents are searched as one corpus (same tools and labels as the CLI's repeated `--doc`),

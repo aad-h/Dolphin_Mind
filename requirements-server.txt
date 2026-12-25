@@ -6,3 +6,4 @@ fastapi>=0.100.0
 uvicorn>=0.23.0
 opentelemetry-api>=1.20.0
 opentelemetry-sdk>=1.20.0
+pypdf>=4.0.0  # PDF uploads (POST /docs with pdf_base64)
