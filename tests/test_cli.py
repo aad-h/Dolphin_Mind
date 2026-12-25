@@ -252,3 +252,84 @@ def test_empty_document_in_corpus_and_double_stdin_are_rejected(tmp_path, book):
     with pytest.raises(SystemExit) as exc:
         run(["q", "--doc", "-", "--doc", "-"])
     assert exc.value.code == 2
+
+
+GUIDE_MD = """# Station guide
+
+Welcome aboard.
+
+## Vault
+The vault code of the archive is 5531.
+
+## Crew
+Captain Mira Vance commands the station.
+"""
+
+
+def test_markdown_doc_cites_section_titles(tmp_path):
+    from dolphinmind.agent import Document
+    from dolphinmind.loaders import load_markdown
+
+    md = tmp_path / "guide.md"
+    md.write_text(GUIDE_MD, encoding="utf-8")
+    doc = Document.from_sections(load_markdown(GUIDE_MD))
+    cid = next(i for i, c in enumerate(doc.chunks) if "5531" in c)
+    script = _script(tmp_path, [
+        {"thought": "look", "tool": "grep", "args": {"pattern": "vault code"}},
+        {"thought": "found", "answer": "5531", "citations": [cid]},
+    ])
+    argv = ["vault code?", "--doc", str(md), "--backend", "scripted", "--script", str(script), "--trace"]
+    code, out, err = run(argv)
+    assert code == 0, err
+    assert f"[chunk {cid} | Station guide > Vault]" in out  # citation and observation both labelled
+    assert f"observation: [chunk {cid} | Station guide > Vault]" in out
+
+    code, out, err = run(argv + ["--json"])
+    cit = json.loads(out)["citations"][0]
+    assert cit["section"] == "Station guide > Vault" and "page" not in cit and "doc" not in cit
+
+    # --format text reads the same file verbatim: no sections, plain labels
+    code, out, err = run(argv[:3] + ["--format", "text", "--backend", "scripted", "--script",
+                                     str(_script(tmp_path, ['{"answer": "x", "citations": []}']))])
+    assert code == 0, err
+
+
+def test_html_from_stdin_and_markdown_in_a_corpus(tmp_path, book):
+    from dolphinmind.agent import Corpus
+    from dolphinmind.loaders import load_markdown
+
+    md = tmp_path / "guide.md"
+    md.write_text(GUIDE_MD, encoding="utf-8")
+    corpus = Corpus([("book.txt", book.read_text()), ("guide.md", load_markdown(GUIDE_MD))])
+    cid = next(i for i, c in enumerate(corpus.chunks) if "Mira" in c)
+    script = _script(tmp_path, [
+        {"thought": "look", "tool": "grep", "args": {"pattern": "captain", "doc": "guide.md"}},
+        {"thought": "found", "answer": "Mira Vance", "citations": [cid]},
+    ])
+    code, out, err = run(["who?", "--doc", str(book), "--doc", str(md), "--backend", "scripted",
+                          "--script", str(script)])
+    assert code == 0, err
+    assert f"[chunk {cid} | guide.md #2 | Station guide > Crew]" in out
+
+    script = _script(tmp_path, [
+        {"thought": "look", "tool": "grep", "args": {"pattern": "code"}},
+        {"thought": "found", "answer": "42", "citations": [0]},
+    ])
+    code, out, err = run(["code?", "--doc", "-", "--format", "html", "--backend", "scripted",
+                          "--script", str(script), "--json"], stdin="<h1>Codes</h1><p>The code is 42.</p>")
+    assert code == 0, err
+    assert json.loads(out)["citations"][0]["section"] == "Codes"
+
+
+def test_unloadable_documents_exit_2(tmp_path):
+    pdf = tmp_path / "scan.pdf"
+    pdf.write_bytes(b"not really a pdf")
+    script = str(_script(tmp_path, ['{"answer": "x"}']))
+    code, _, err = run(["q", "--doc", str(pdf), "--backend", "scripted", "--script", script])
+    assert code == 2 and "scan.pdf" in err
+    code, _, err = run(["q", "--doc", "-", "--format", "pdf", "--backend", "scripted", "--script", script])
+    assert code == 2 and "stdin" in err
+    md = tmp_path / "blank.md"
+    md.write_text("<!-- nothing -->\n", encoding="utf-8")
+    code, _, err = run(["q", "--doc", str(md), "--backend", "scripted", "--script", script])
+    assert code == 2 and "empty" in err

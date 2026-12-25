@@ -181,9 +181,19 @@ and observation, plus token usage for API backends.
 | `--script replies.json` | scripted backend: JSON list of model replies, for offline demos |
 | `--semantic` | `search_doc` matches meaning and keywords (hybrid; loads `all-MiniLM-L6-v2`); default is BM25 keyword search with no download |
 | `--max-steps`, `--chunk-size`, `--overlap` | tool budget and chunking |
+| `--format text\|markdown\|html\|pdf` | how to read every `--doc` (default: by extension, `.md` / `.html` / `.pdf`; stdin is text) |
 | `--json` | machine-readable result (answer, citations with text, steps, usage) |
 
 `--doc -` reads the document from stdin. Exit codes: 0 ok, 1 backend error, 2 bad usage.
+
+**Markdown, HTML and PDF.** `--doc guide.md`, `--doc page.html` and `--doc report.pdf` are
+split into sections before chunking (`dolphinmind/loaders.py`): Markdown and HTML at their
+headings, PDFs page by page (titled with the chapter bookmark, when the PDF has an outline).
+No chunk spans two sections, and the agent sees and cites chunks as
+`[chunk 7 | Install > Linux]` or `[chunk 31 | Results, p. 12]`; `--json` adds `section` and
+`page` to each citation. Markdown and HTML need only the standard library; PDFs need the
+optional `pypdf` (`pip install pypdf`), and scanned PDFs without a text layer are rejected
+(no OCR). In code: `Document.from_sections(load_document("report.pdf"))`.
 
 **Several documents.** Repeat `--doc` to search a corpus:
 `python -m dolphinmind.agent "When did the board approve it?" --doc minutes.txt --doc memo.txt`.
@@ -514,6 +524,7 @@ dolphinmind/
   rerank.py        # cross-encoder / LLM rerankers and the retrieve-many-then-rerank wrapper
   models.py        # Qwen2.5-3B / SmolLM3-3B (YaRN) loading and generation
   evaluation.py    # needles, haystack builder, scoring, Cohen's d
+  loaders.py       # Markdown / HTML / PDF (optional pypdf) -> sections with titles and pages
   agent/           # DolphinAgent: LLM backends, tools, ReAct loop with citations,
                    # parallel planner/worker/verifier multi-agent, token/cost budgets,
                    # tracing (in-memory spans + OpenTelemetry export), CLI

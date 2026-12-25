@@ -1,7 +1,9 @@
 """Command-line entry point: ``python -m dolphinmind.agent "question" --doc book.txt``.
 
 Repeat ``--doc`` to search several documents at once (a :class:`~dolphinmind.agent.tools.Corpus`);
-citations then name the document each chunk came from.
+citations then name the document each chunk came from. Markdown, HTML and PDF files (by
+extension, or ``--format``) are split at headings / pages, so citations also name the section
+and page.
 
 Backends:
   scripted  replay canned JSON replies from ``--script`` (offline demos and tests)
@@ -15,12 +17,13 @@ import argparse
 import json
 import os
 import sys
-from typing import Any, List, Optional, TextIO
+from typing import Any, List, Optional, TextIO, Union
 
+from ..loaders import FORMATS, Section, describe_location, format_for, load_document, parse_document
 from ..retrieval import SemanticRetriever, default_retriever
 from .llm import HFChatLLM, LLMError, OpenAICompatLLM, ScriptedLLM
 from .react import AgentResult, ReActAgent, Step
-from .tools import AnyDoc, Corpus, Document, Toolbox, chunk_source
+from .tools import AnyDoc, Corpus, Document, Toolbox, chunk_location, chunk_source
 from .tracing import Tracer, format_trace
 
 BACKENDS = ("scripted", "openai", "hf")
@@ -33,7 +36,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("question", help="question to answer")
     p.add_argument("--doc", required=True, action="append", dest="docs", metavar="DOC",
-                   help="path to a UTF-8 text file, or '-' for stdin; repeat to search several documents")
+                   help="path to a text, Markdown, HTML or PDF file, or '-' for stdin; repeat to search several "
+                        "documents")
+    p.add_argument("--format", choices=FORMATS, dest="fmt",
+                   help="how to read every --doc (default: by file extension; stdin is text)")
     p.add_argument("--backend", choices=BACKENDS, default="openai", help="chat backend (default: openai)")
     p.add_argument("--model", help="model name (openai: DOLPHIN_MODEL or gpt-4o-mini; hf: Qwen2.5-3B-Instruct)")
     p.add_argument("--base-url", help="OpenAI-compatible base URL (default: DOLPHIN_BASE_URL or OpenAI)")
@@ -74,11 +80,22 @@ def build_llm(args: argparse.Namespace) -> Any:
     return HFChatLLM(model, tokenizer)
 
 
-def _read_doc(path: str, stdin: TextIO) -> str:
+def _read_doc(path: str, stdin: TextIO, fmt: Optional[str] = None) -> Union[str, List[Section]]:
+    """Plain text as a string; Markdown / HTML / PDF as loader sections (titles, pages)."""
+    fmt = fmt or ("text" if path == "-" else format_for(path))
     if path == "-":
-        return stdin.read()
-    with open(path, encoding="utf-8") as f:
-        return f.read()
+        if fmt == "pdf":
+            raise ValueError("PDF cannot be read from stdin; pass a file path")
+        text = stdin.read()
+        return text if fmt == "text" else parse_document(text, fmt)
+    if fmt == "text":
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    return load_document(path, fmt)
+
+
+def _is_empty(content: Union[str, List[Section]]) -> bool:
+    return not content.strip() if isinstance(content, str) else not any(s.text.strip() for s in content)
 
 
 def doc_names(paths: List[str]) -> List[str]:
@@ -93,12 +110,25 @@ def citation_dict(doc: AnyDoc, chunk_id: int) -> dict:
     name, local = chunk_source(doc, chunk_id)
     if name is not None:
         out.update(doc=name, doc_chunk_id=local)
+    title, page = chunk_location(doc, chunk_id)
+    if title is not None:
+        out["section"] = title
+    if page is not None:
+        out["page"] = page
     return out
 
 
 def _snippet(text: str, n: int = 160) -> str:
     text = " ".join(text.split())
     return text if len(text) <= n else text[: n - 3] + "..."
+
+
+def _citation_label(doc: AnyDoc, chunk_id: int) -> str:
+    """Like :func:`chunk_label`, with the chunk's id inside its own document: ``chunk 9 | b.md #2 | Usage``."""
+    name, local = chunk_source(doc, chunk_id)
+    parts = [f"chunk {chunk_id}"] + ([f"{name} #{local}"] if name is not None else [])
+    where = describe_location(*chunk_location(doc, chunk_id))
+    return " | ".join(parts + ([where] if where else []))
 
 
 def format_result(result: AgentResult, doc: AnyDoc, trace: bool = False, usage: Any = None) -> str:
@@ -118,9 +148,7 @@ def format_result(result: AgentResult, doc: AnyDoc, trace: bool = False, usage: 
     if result.citations:
         lines.append("Citations:")
         for c in result.citations:
-            name, local = chunk_source(doc, c)
-            label = f"chunk {c}" if name is None else f"chunk {c} | {name} #{local}"
-            lines.append(f"  [{label}] {_snippet(doc.chunks[c])}")
+            lines.append(f"  [{_citation_label(doc, c)}] {_snippet(doc.chunks[c])}")
     else:
         lines.append("Citations: none")
     summary = f"Stopped: {result.stopped} | tool calls: {result.tool_calls}"
@@ -162,14 +190,17 @@ def main(argv: Optional[List[str]] = None, stdin: TextIO = sys.stdin, stdout: Te
 
     if args.docs.count("-") > 1:
         parser.error("stdin ('-') can be given as --doc only once")
-    texts: List[str] = []
+    texts: List[Union[str, List[Section]]] = []
     for path in args.docs:
         try:
-            text = _read_doc(path, stdin)
+            text = _read_doc(path, stdin, args.fmt)
         except OSError as e:
             print(f"error: cannot read --doc: {e}", file=stderr)
             return 2
-        if not text.strip():
+        except (ImportError, ValueError) as e:  # missing pypdf, image-only PDF, bad UTF-8
+            print(f"error: cannot load --doc {path!r}: {e}", file=stderr)
+            return 2
+        if _is_empty(text):
             print("error: document is empty" if len(args.docs) == 1 else f"error: document {path!r} is empty",
                   file=stderr)
             return 2
@@ -183,7 +214,9 @@ def main(argv: Optional[List[str]] = None, stdin: TextIO = sys.stdin, stdout: Te
 
     doc: AnyDoc
     if len(texts) == 1:
-        doc = Document(texts[0], chunk_size=args.chunk_size, overlap=args.overlap)
+        only = texts[0]
+        doc = (Document(only, chunk_size=args.chunk_size, overlap=args.overlap) if isinstance(only, str)
+               else Document.from_sections(only, chunk_size=args.chunk_size, overlap=args.overlap))
     else:
         doc = Corpus(list(zip(doc_names(args.docs), texts)), chunk_size=args.chunk_size, overlap=args.overlap)
     retriever = default_retriever(SemanticRetriever() if args.semantic else None)

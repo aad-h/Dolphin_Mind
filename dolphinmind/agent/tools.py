@@ -9,7 +9,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
-from ..loaders import Section
+from ..loaders import Section, describe_location
 from ..retrieval import Retriever, chunk_sentences
 
 Location = Tuple[Optional[str], Optional[int]]  # (section title, 1-based page)
@@ -124,6 +124,14 @@ def chunk_location(doc: AnyDoc, chunk_id: int) -> Location:
     return doc.locations[chunk_id]
 
 
+def chunk_label(doc: AnyDoc, chunk_id: int, doc_prefix: str = "") -> str:
+    """``"chunk 7 | doc: guide.md | Install > Linux, p. 3"``: id, then document and location when known."""
+    name, _ = chunk_source(doc, chunk_id)
+    parts = [f"chunk {chunk_id}"] + ([f"{doc_prefix}{name}"] if name is not None else [])
+    where = describe_location(*chunk_location(doc, chunk_id))
+    return " | ".join(parts + ([where] if where else []))
+
+
 def chunk_source(doc: AnyDoc, chunk_id: int) -> Tuple[Optional[str], int]:
     """``(document name, local id)`` for a corpus chunk; ``(None, chunk_id)`` for a single document."""
     return doc.source(chunk_id) if isinstance(doc, Corpus) else (None, chunk_id)
@@ -146,6 +154,7 @@ class Toolbox:
 
     ``search_doc`` is offered only with a ``retriever``, described the way that retriever
     matches (keywords, meaning or both), so the model is never told about a tool that cannot work.
+    Chunks from loaded Markdown / HTML / PDF are labelled with their section title and page.
     Over a :class:`Corpus` every shown chunk is labelled with its document, ``search_doc`` and
     ``grep`` take an optional ``doc`` name to search one document only, and a ``list_docs``
     tool lists the documents with their chunk-id ranges.
@@ -172,8 +181,7 @@ class Toolbox:
         return "\n\n".join(f"[{self._label(i)}] {self.doc.chunks[i][: self.max_chars]}" for i in ids)
 
     def _label(self, i: int) -> str:
-        name, _ = chunk_source(self.doc, i)
-        return f"chunk {i}" if name is None else f"chunk {i} | doc: {name}"
+        return chunk_label(self.doc, i, doc_prefix="doc: ")
 
     def _scope(self, doc: Optional[str]) -> Union[range, str]:
         """Chunk ids a ``doc`` filter allows (all chunks when None), or an error for the model."""

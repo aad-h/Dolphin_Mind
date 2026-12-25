@@ -193,3 +193,24 @@ def test_corpus_mixes_text_and_sectioned_documents():
     assert chunk_location(c, 0) == (None, None)
     assert c.documents[1] == ("guide.md", "Setup\nRun setup.py.\n\nUse\nCall run().")
     assert c.sections["plain.txt"] is None and len(c.sections["guide.md"]) == 2
+
+
+def test_toolbox_labels_chunks_with_section_and_page():
+    from dolphinmind.agent import Toolbox, chunk_label
+    from dolphinmind.retrieval import BM25Retriever
+
+    doc = Document.from_sections([Section("Intro text.", None, 1), Section("Alpha code 4417.", "Alpha", 2)])
+    tb = Toolbox(doc, BM25Retriever())
+    assert tb.call("grep", {"pattern": "4417"}) == "[chunk 1 | Alpha, p. 2] Alpha code 4417."
+    assert tb.call("read_section", {"chunk_id": 0}) == "[chunk 0 | p. 1] Intro text."
+    c = Corpus([("a.pdf", [Section("Alpha code 4417.", "Alpha", 2)]), ("b.txt", "Beta code 9902.")])
+    assert chunk_label(c, 0, doc_prefix="doc: ") == "chunk 0 | doc: a.pdf | Alpha, p. 2"
+    assert chunk_label(c, 1) == "chunk 1 | b.txt"
+
+
+def test_broken_pdf_raises_value_error():
+    def boom(stream):
+        raise RuntimeError("EOF marker not found")
+
+    with pytest.raises(ValueError, match="cannot read PDF: EOF marker"):
+        load_pdf(b"junk", reader_factory=boom)

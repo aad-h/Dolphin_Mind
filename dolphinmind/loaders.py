@@ -237,20 +237,26 @@ def load_pdf(source: Union[str, bytes], reader_factory: Optional[Callable[[io.By
 
     ``source`` is a path or the file's bytes. When the PDF has bookmarks, each page is
     titled with the chapter (top-level bookmark) it falls in. ``reader_factory`` replaces
-    ``pypdf.PdfReader`` (tests). Raises ValueError when no page has any text.
+    ``pypdf.PdfReader`` (tests). Raises ValueError for an unreadable file or when no page
+    has any text, ImportError when pypdf is missing.
     """
     if isinstance(source, str):
         with open(source, "rb") as f:
             source = f.read()
-    reader = (reader_factory or _pdf_reader)(io.BytesIO(source))
-    chapters = _outline_titles(reader)
-    sections: List[Section] = []
-    title: Optional[str] = None
-    for i, page in enumerate(reader.pages):
-        title = chapters.get(i, title)
-        text = (page.extract_text() or "").strip()
-        if text:
-            sections.append(Section(text, title, i + 1))
+    try:
+        reader = (reader_factory or _pdf_reader)(io.BytesIO(source))
+        chapters = _outline_titles(reader)
+        sections: List[Section] = []
+        title: Optional[str] = None
+        for i, page in enumerate(reader.pages):
+            title = chapters.get(i, title)
+            text = (page.extract_text() or "").strip()
+            if text:
+                sections.append(Section(text, title, i + 1))
+    except ImportError:
+        raise
+    except Exception as e:  # noqa: BLE001 - pypdf raises its own error types for broken files
+        raise ValueError(f"cannot read PDF: {e}") from e
     if not sections:
         raise ValueError("the PDF has no extractable text (scanned images need OCR first)")
     return sections
