@@ -13,6 +13,9 @@ faiss-cpu>=1.7.4
 # agent API backend (OpenAI-compatible endpoints)
 httpx>=0.25.0
 
+# document loaders: PDF text extraction (optional; Markdown/HTML need nothing)
+pypdf>=4.0.0
+
 # HTTP service (python -m dolphinmind.server)
 fastapi>=0.100.0
 uvicorn>=0.23.0

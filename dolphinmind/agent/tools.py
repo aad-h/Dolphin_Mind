@@ -9,20 +9,55 @@ import re
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
+from ..loaders import Section
 from ..retrieval import Retriever, chunk_sentences
+
+Location = Tuple[Optional[str], Optional[int]]  # (section title, 1-based page)
+
+
+def _chunk_sections(sections: Sequence[Section], chunk_size: int, overlap: int) -> Tuple[List[str], List[Location]]:
+    """Chunk each section separately (no chunk spans two sections); chunks plus their locations."""
+    chunks: List[str] = []
+    locations: List[Location] = []
+    for sec in sections:
+        if not sec.text.strip():
+            continue
+        parts = chunk_sentences(sec.text, chunk_size, overlap) or [sec.text]
+        chunks += parts
+        locations += [(sec.title, sec.page)] * len(parts)
+    return chunks, locations
 
 
 @dataclass
 class Document:
-    """A long text split into numbered chunks the agent can search and cite."""
+    """A long text split into numbered chunks the agent can search and cite.
+
+    Built from loader :class:`~dolphinmind.loaders.Section` objects (:meth:`from_sections`),
+    each section is chunked on its own and ``locations[i]`` gives chunk ``i``'s
+    ``(section title, page)``; plain-text documents have ``(None, None)`` everywhere.
+    """
 
     text: str
     chunk_size: int = 256
     overlap: int = 64
+    sections: Optional[List[Section]] = None
     chunks: List[str] = field(init=False)
+    locations: List[Location] = field(init=False)
 
     def __post_init__(self):
+        if self.sections is not None:
+            self.sections = list(self.sections)
+            self.chunks, self.locations = _chunk_sections(self.sections, self.chunk_size, self.overlap)
+            if self.chunks:
+                return
         self.chunks = chunk_sentences(self.text, self.chunk_size, self.overlap) or [self.text]
+        self.locations = [(None, None)] * len(self.chunks)
+
+    @classmethod
+    def from_sections(cls, sections: Sequence[Section], chunk_size: int = 256, overlap: int = 64) -> "Document":
+        """A document from loader output; ``text`` joins the section texts with blank lines."""
+        sections = list(sections)
+        return cls("\n\n".join(s.text for s in sections), chunk_size, overlap, sections)
 
 
 @dataclass
@@ -33,29 +68,39 @@ class Corpus:
     single :class:`Document`; :meth:`source` maps a global id back to ``(document name, chunk
     id within that document)``. No chunk ever spans two documents. ``text`` joins the
     documents with blank lines (for size reporting only).
+
+    A document may be given as loader sections instead of text; its chunks then carry
+    section titles / pages in ``locations`` and ``documents`` holds its joined text.
     """
 
-    documents: Sequence[Tuple[str, str]]  # (name, text), names unique
+    documents: Sequence[Tuple[str, Union[str, Sequence[Section]]]]  # (name, text or sections), names unique
     chunk_size: int = 256
     overlap: int = 64
     chunks: List[str] = field(init=False)
+    locations: List[Location] = field(init=False)
     text: str = field(init=False)
+    sections: Dict[str, Optional[List[Section]]] = field(init=False, repr=False)  # name -> loader sections
     _sources: List[Tuple[str, int]] = field(init=False, repr=False)
     _ranges: Dict[str, range] = field(init=False, repr=False)
 
     def __post_init__(self):
-        self.documents = [(str(n), str(t)) for n, t in self.documents]
+        parsed = [(str(n), Document.from_sections(t, self.chunk_size, self.overlap) if not isinstance(t, str)
+                   else Document(t, self.chunk_size, self.overlap)) for n, t in self.documents]
+        self.documents = [(n, d.text) for n, d in parsed]
         if not self.documents:
             raise ValueError("a corpus needs at least one document")
         names = [n for n, _ in self.documents]
         if len(set(names)) != len(names) or any(not n.strip() for n in names):
             raise ValueError("document names must be unique and non-empty")
-        self.chunks, self._sources, self._ranges = [], [], {}
-        for name, text in self.documents:
-            parts = Document(text, self.chunk_size, self.overlap).chunks
+        self.chunks, self.locations, self._sources, self._ranges = [], [], [], {}
+        self.sections = {}
+        for name, doc in parsed:
+            parts = doc.chunks
             self._ranges[name] = range(len(self.chunks), len(self.chunks) + len(parts))
             self._sources += [(name, j) for j in range(len(parts))]
             self.chunks += parts
+            self.locations += doc.locations
+            self.sections[name] = doc.sections
         self.text = "\n\n".join(t for _, t in self.documents)
 
     @property
@@ -72,6 +117,11 @@ class Corpus:
 
 
 AnyDoc = Union[Document, Corpus]
+
+
+def chunk_location(doc: AnyDoc, chunk_id: int) -> Location:
+    """``(section title, page)`` of a chunk; ``(None, None)`` when the loader recorded neither."""
+    return doc.locations[chunk_id]
 
 
 def chunk_source(doc: AnyDoc, chunk_id: int) -> Tuple[Optional[str], int]:

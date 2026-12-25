@@ -10,4 +10,5 @@ gradio>=4.0.0
 
 # tests
 pytest>=7.0.0
+pypdf>=4.0.0  # PDF loader tests (skipped if absent)
 playwright>=1.40.0  # optional: headless-browser tests of the web UI (skipped if absent)
