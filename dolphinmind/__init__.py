@@ -3,6 +3,7 @@
 from .retrieval import (BM25Retriever, HashingEmbedder, HybridRetriever, Retriever, SemanticRetriever, chunk_sentences,
                         default_retriever, fixed_chunks)
 from .rerank import CrossEncoderReranker, LLMReranker, Reranker, RerankingRetriever, rerank
+from .index_store import IndexStore
 from .evaluation import insert_needle, check_answer, cohens_d, set_seed
 
 __all__ = [
@@ -17,6 +18,7 @@ __all__ = [
     "rerank",
     "HashingEmbedder",
     "HybridRetriever",
+    "IndexStore",
     "Retriever",
     "SemanticRetriever",
     "insert_needle",

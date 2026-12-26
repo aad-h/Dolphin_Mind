@@ -5,6 +5,10 @@ citations then name the document each chunk came from. Markdown, HTML and PDF fi
 extension, or ``--format``) are split at headings / pages, so citations also name the section
 and page.
 
+``--index-dir DIR`` (or ``DOLPHIN_INDEX_DIR``) keeps a persistent
+:class:`~dolphinmind.index_store.IndexStore`: loaded Markdown / HTML / PDF content and, with
+``--semantic``, chunk embeddings are reused on the next run over the same files.
+
 Backends:
   scripted  replay canned JSON replies from ``--script`` (offline demos and tests)
   openai    any OpenAI-compatible endpoint; key from ``DOLPHIN_API_KEY`` only
@@ -16,9 +20,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import sys
 from typing import Any, List, Optional, TextIO, Union
 
+from ..index_store import IndexStore, content_key
 from ..loaders import FORMATS, Section, describe_location, format_for, load_document, parse_document
 from ..retrieval import SemanticRetriever, default_retriever
 from .llm import HFChatLLM, LLMError, OpenAICompatLLM, ScriptedLLM
@@ -50,6 +56,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--semantic", action="store_true",
                    help="search_doc matches meaning as well as keywords (hybrid; loads a sentence-transformers "
                         "model). Default: BM25 keyword search, no download")
+    p.add_argument("--index-dir", default=os.environ.get("DOLPHIN_INDEX_DIR") or None, metavar="DIR",
+                   help="persistent index cache: reuse loaded documents and --semantic chunk embeddings across "
+                        "runs (default: DOLPHIN_INDEX_DIR; off when unset)")
     p.add_argument("--trace", action="store_true", help="print every thought, tool call and observation")
     p.add_argument("--spans", action="store_true",
                    help="print the timed span tree (agent run, LLM and tool calls) to stderr")
@@ -80,9 +89,24 @@ def build_llm(args: argparse.Namespace) -> Any:
     return HFChatLLM(model, tokenizer)
 
 
-def _read_doc(path: str, stdin: TextIO, fmt: Optional[str] = None) -> Union[str, List[Section]]:
-    """Plain text as a string; Markdown / HTML / PDF as loader sections (titles, pages)."""
+def _read_doc(path: str, stdin: TextIO, fmt: Optional[str] = None,
+              index: Optional[IndexStore] = None) -> Union[str, List[Section]]:
+    """Plain text as a string; Markdown / HTML / PDF as loader sections (titles, pages).
+
+    With an ``index``, a file's loaded sections are stored under the hash of its bytes and
+    reused when the same file is read again (PDF text extraction is the slow part).
+    """
     fmt = fmt or ("text" if path == "-" else format_for(path))
+    if index is not None and path != "-" and fmt != "text":
+        with open(path, "rb") as fb:
+            data = fb.read()
+        key = content_key(data, fmt)
+        hit = index.load_content(key)
+        if hit is not None and not isinstance(hit[0], str):
+            return hit[0]
+        sections = parse_document(data, fmt)
+        index.save_content(key, sections, format=fmt, name=os.path.basename(path))
+        return sections
     if path == "-":
         if fmt == "pdf":
             raise ValueError("PDF cannot be read from stdin; pass a file path")
@@ -190,10 +214,17 @@ def main(argv: Optional[List[str]] = None, stdin: TextIO = sys.stdin, stdout: Te
 
     if args.docs.count("-") > 1:
         parser.error("stdin ('-') can be given as --doc only once")
+    index: Optional[IndexStore] = None
+    if args.index_dir:
+        try:
+            index = IndexStore(args.index_dir)
+        except (OSError, sqlite3.Error) as e:
+            print(f"error: cannot open --index-dir {args.index_dir!r}: {e}", file=stderr)
+            return 2
     texts: List[Union[str, List[Section]]] = []
     for path in args.docs:
         try:
-            text = _read_doc(path, stdin, args.fmt)
+            text = _read_doc(path, stdin, args.fmt, index)
         except OSError as e:
             print(f"error: cannot read --doc: {e}", file=stderr)
             return 2
@@ -219,7 +250,10 @@ def main(argv: Optional[List[str]] = None, stdin: TextIO = sys.stdin, stdout: Te
                else Document.from_sections(only, chunk_size=args.chunk_size, overlap=args.overlap))
     else:
         doc = Corpus(list(zip(doc_names(args.docs), texts)), chunk_size=args.chunk_size, overlap=args.overlap)
-    retriever = default_retriever(SemanticRetriever() if args.semantic else None)
+    semantic = None
+    if args.semantic:
+        semantic = SemanticRetriever(cache=index) if index is not None else SemanticRetriever()
+    retriever = default_retriever(semantic)
     tracer = Tracer(max_traces=1) if args.spans else None
     try:
         result = ReActAgent(llm, Toolbox(doc, retriever), max_steps=args.max_steps,
@@ -234,6 +268,8 @@ def main(argv: Optional[List[str]] = None, stdin: TextIO = sys.stdin, stdout: Te
 
     if tracer is not None and tracer.traces():
         print(format_trace(tracer.traces()[0]), file=stderr)
+    if index is not None and (args.trace or args.spans) and semantic is not None:
+        print(f"index: {index.hits} chunk embeddings reused, {index.misses} computed ({index.root})", file=stderr)
     usage = getattr(llm, "usage", None)
     if args.as_json:
         print(json.dumps(result_to_dict(result, doc, usage), indent=2), file=stdout)

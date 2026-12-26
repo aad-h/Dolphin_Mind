@@ -45,6 +45,13 @@ def chunk_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def content_key(data: Union[str, bytes], fmt: str) -> str:
+    """Key for loaded content: the raw file bytes and the loader format (chunking plays no part)."""
+    h = hashlib.sha256(f"{fmt}\0".encode("utf-8"))
+    h.update(data.encode("utf-8") if isinstance(data, str) else data)
+    return "src_" + h.hexdigest()[:32]
+
+
 def embedder_id(embedder: Any, explicit: Optional[str] = None) -> Optional[str]:
     """Identifier under which an embedder's vectors are cached (``None`` when it cannot be named).
 

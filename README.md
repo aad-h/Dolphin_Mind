@@ -182,6 +182,7 @@ and observation, plus token usage for API backends.
 | `--semantic` | `search_doc` matches meaning and keywords (hybrid; loads `all-MiniLM-L6-v2`); default is BM25 keyword search with no download |
 | `--max-steps`, `--chunk-size`, `--overlap` | tool budget and chunking |
 | `--format text\|markdown\|html\|pdf` | how to read every `--doc` (default: by extension, `.md` / `.html` / `.pdf`; stdin is text) |
+| `--index-dir DIR` | persistent index cache (default `DOLPHIN_INDEX_DIR`, off when unset): reuse loaded Markdown / HTML / PDF and `--semantic` chunk embeddings across runs |
 | `--json` | machine-readable result (answer, citations with text, steps, usage) |
 
 `--doc -` reads the document from stdin. Exit codes: 0 ok, 1 backend error, 2 bad usage.
@@ -194,6 +195,15 @@ No chunk spans two sections, and the agent sees and cites chunks as
 `page` to each citation. Markdown and HTML need only the standard library; PDFs need the
 optional `pypdf` (`pip install pypdf`), and scanned PDFs without a text layer are rejected
 (no OCR). In code: `Document.from_sections(load_document("report.pdf"))`.
+
+**Persistent indexes.** With `--index-dir ~/.cache/dolphin` (or `DOLPHIN_INDEX_DIR`), the
+second question about the same files skips the slow work: loaded Markdown / HTML / PDF content
+is stored under the hash of the file's bytes, and `--semantic` chunk embeddings are stored in
+SQLite under the embedder id and the hash of each chunk's text (`dolphinmind/index_store.py`).
+Because entries are content-addressed, an edited file only re-embeds the chunks that changed,
+a chunk shared by two documents is embedded once, and a stale entry can never be served.
+`--trace` reports `index: 412 chunk embeddings reused, 0 computed`. BM25 indexes take
+milliseconds and are rebuilt. In code: `SemanticRetriever(cache=IndexStore("idx"))`.
 
 **Several documents.** Repeat `--doc` to search a corpus:
 `python -m dolphinmind.agent "When did the board approve it?" --doc minutes.txt --doc memo.txt`.
@@ -530,6 +540,7 @@ dolphinmind/
   models.py        # Qwen2.5-3B / SmolLM3-3B (YaRN) loading and generation
   evaluation.py    # needles, haystack builder, scoring, Cohen's d
   loaders.py       # Markdown / HTML / PDF (optional pypdf) -> sections with titles and pages
+  index_store.py   # persistent content-addressed cache of chunk embeddings and loaded documents
   agent/           # DolphinAgent: LLM backends, tools, ReAct loop with citations,
                    # parallel planner/worker/verifier multi-agent, token/cost budgets,
                    # tracing (in-memory spans + OpenTelemetry export), CLI

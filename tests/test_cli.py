@@ -333,3 +333,73 @@ def test_unloadable_documents_exit_2(tmp_path):
     md.write_text("<!-- nothing -->\n", encoding="utf-8")
     code, _, err = run(["q", "--doc", str(md), "--backend", "scripted", "--script", script])
     assert code == 2 and "empty" in err
+
+
+def test_index_dir_reuses_loaded_markdown_across_runs(tmp_path, monkeypatch):
+    from dolphinmind.agent import Document
+    from dolphinmind.loaders import load_markdown
+
+    monkeypatch.delenv("DOLPHIN_INDEX_DIR", raising=False)
+    md = tmp_path / "guide.md"
+    md.write_text(GUIDE_MD, encoding="utf-8")
+    cid = next(i for i, c in enumerate(Document.from_sections(load_markdown(GUIDE_MD)).chunks) if "5531" in c)
+    replies = [{"thought": "look", "tool": "grep", "args": {"pattern": "vault code"}},
+               {"thought": "found", "answer": "5531", "citations": [cid]}]
+    idx = tmp_path / "idx"
+    argv = ["vault code?", "--doc", str(md), "--backend", "scripted", "--index-dir", str(idx), "--json"]
+    code, first, err = run(argv + ["--script", str(_script(tmp_path, replies))])
+    assert code == 0, err
+    assert len(list((idx / "docs").glob("src_*.json"))) == 1
+
+    def no_parse(*a, **k):
+        raise AssertionError("loaded content should come from the index")
+
+    monkeypatch.setattr(cli, "parse_document", no_parse)
+    code, second, err = run(argv + ["--script", str(_script(tmp_path, replies))])
+    assert code == 0, err
+    assert json.loads(second)["citations"] == json.loads(first)["citations"]
+    assert json.loads(second)["citations"][0]["section"] == "Station guide > Vault"
+
+    md.write_text(GUIDE_MD.replace("5531", "7777"), encoding="utf-8")  # edited file: new key, parsed afresh
+    with pytest.raises(AssertionError, match="from the index"):
+        run(argv + ["--script", str(_script(tmp_path, replies))])
+
+
+def test_index_dir_reuses_semantic_embeddings_and_reads_env(tmp_path, book, monkeypatch):
+    from dolphinmind.retrieval import HashingEmbedder, SemanticRetriever
+
+    pytest.importorskip("faiss")
+    encoded = []
+
+    class Counting(HashingEmbedder):
+        def encode(self, texts, **kw):
+            encoded.extend(texts)
+            return super().encode(texts, **kw)
+
+    monkeypatch.setattr(cli, "SemanticRetriever", lambda **kw: SemanticRetriever(Counting(256), **kw))
+    monkeypatch.setenv("DOLPHIN_INDEX_DIR", str(tmp_path / "envidx"))
+    cid = _needle_cid(book)
+    argv = ["q", "--doc", str(book), "--backend", "scripted", "--semantic", "--trace"]
+    code, _, err = run(argv + ["--script", str(_script(tmp_path, _replies(cid)))])
+    assert code == 0, err
+    from dolphinmind.agent import Document
+
+    n_chunks = len(Document(book.read_text()).chunks)
+    assert encoded and len(encoded) == len(set(encoded))  # repeated chunks are embedded once
+    assert f"0 chunk embeddings reused, {n_chunks} computed" in err
+    assert (tmp_path / "envidx" / "embeddings.sqlite").exists()
+
+    encoded.clear()
+    code, out, err = run(argv + ["--script", str(_script(tmp_path, _replies(cid)))])
+    assert code == 0, err
+    assert encoded == [] and f"{n_chunks} chunk embeddings reused, 0 computed" in err
+    assert "Answer: ALPHA7392BETA" in out
+
+
+def test_unusable_index_dir_exits_2(tmp_path, book, monkeypatch):
+    monkeypatch.delenv("DOLPHIN_INDEX_DIR", raising=False)
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("x", encoding="utf-8")
+    code, _, err = run(["q", "--doc", str(book), "--backend", "scripted", "--script",
+                        str(_script(tmp_path, ['{"answer": "x"}'])), "--index-dir", str(blocker)])
+    assert code == 2 and "--index-dir" in err
