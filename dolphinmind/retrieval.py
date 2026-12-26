@@ -5,9 +5,12 @@ from __future__ import annotations
 import re
 import zlib
 from collections import Counter
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from .index_store import IndexStore
 
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+")
 _WORD = re.compile(r"[^\W_]+")
@@ -82,6 +85,11 @@ class HashingEmbedder:
             raise ValueError("dim must be >= 1")
         self.dim = dim
 
+    @property
+    def cache_id(self) -> str:
+        """Names these vectors in an :class:`~dolphinmind.index_store.IndexStore` (bump on algorithm change)."""
+        return f"hashing-v1-{self.dim}"
+
     def encode(self, texts: List[str], **_) -> np.ndarray:
         out = np.zeros((len(texts), self.dim), dtype="float32")
         for row, text in enumerate(texts):
@@ -120,17 +128,32 @@ class Retriever:
 
 
 class SemanticRetriever(Retriever):
-    """Embed chunks into a FAISS inner-product index and fetch the top-k for a query."""
+    """Embed chunks into a FAISS inner-product index and fetch the top-k for a query.
+
+    With an :class:`~dolphinmind.index_store.IndexStore` as ``cache``, chunk embeddings are
+    read from disk when present and only new chunks are encoded. Cached vectors are filed
+    under ``cache_id``: by default ``model_name`` when the model is loaded here, else the
+    embedder's own ``cache_id`` attribute; a cache with neither is a ValueError, because
+    vectors from two different models must never be mixed.
+    """
 
     name = "semantic"
     description = "semantic search by meaning; finds paraphrases, so describe what you are looking for"
 
-    def __init__(self, embedding_model=None, model_name: str = "sentence-transformers/all-MiniLM-L6-v2"):
-        if embedding_model is None:
+    def __init__(self, embedding_model=None, model_name: str = "sentence-transformers/all-MiniLM-L6-v2",
+                 cache: Optional["IndexStore"] = None, cache_id: Optional[str] = None):
+        from .index_store import embedder_id
+
+        loaded_here = embedding_model is None
+        if loaded_here:
             from sentence_transformers import SentenceTransformer
 
             embedding_model = SentenceTransformer(model_name, device="cpu")
         self.embedder = embedding_model
+        self.cache = cache
+        self.cache_id = embedder_id(embedding_model, cache_id or (model_name if loaded_here else None))
+        if cache is not None and self.cache_id is None:
+            raise ValueError("a cached SemanticRetriever needs cache_id (or an embedder with a cache_id attribute)")
         self.chunks: List[str] = []
         self.index = None
 
@@ -139,7 +162,11 @@ class SemanticRetriever(Retriever):
 
         if not chunks:
             raise ValueError("no chunks to index")
-        emb = np.asarray(self.embedder.encode(chunks, show_progress_bar=False, batch_size=32), dtype="float32")
+        if self.cache is not None:
+            emb = self.cache.encode(self.embedder, self.cache_id, chunks, show_progress_bar=False, batch_size=32)
+        else:
+            emb = np.asarray(self.embedder.encode(chunks, show_progress_bar=False, batch_size=32), dtype="float32")
+        emb = emb.copy()  # normalize_L2 works in place; never touch cached or caller-owned arrays
         faiss.normalize_L2(emb)
         self.index = faiss.IndexFlatIP(emb.shape[1])
         self.index.add(emb)
