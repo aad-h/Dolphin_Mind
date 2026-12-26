@@ -235,6 +235,12 @@ curl -s localhost:8000/ask -H 'content-type: application/json' \
 curl -N 'localhost:8000/ask/stream?doc_id=2cde0372ff5c1625&question=Who+killed+the+count%3F'
 ```
 
+With `--index-dir DIR` (or `DOLPHIN_INDEX_DIR`) every upload and its chunk embeddings are also
+saved to disk, so a `doc_id` (or a corpus of them) keeps working after a restart or an LRU
+eviction: it is rebuilt from disk on first use, without re-parsing PDFs or re-embedding.
+`GET /health` then reports `index: {documents, vectors, hits, misses}`. In Docker, mount a
+volume there: `docker run -v dolphin-index:/index -e DOLPHIN_INDEX_DIR=/index ...`.
+
 Open <http://localhost:8000/> for the web UI: upload a `.txt`, `.md`, `.html` or `.pdf` file (or paste text),
 ask a question, watch each tool call stream in as the agent makes it, and click a
 citation (or any `[chunk N]` in a tool observation) to read that chunk with the answer
@@ -243,7 +249,7 @@ highlighted. It is one static HTML file with no build step or external assets.
 | Endpoint | Behaviour |
 |----------|-----------|
 | `GET /` | single-page web UI (upload, ask, live steps, clickable citations) |
-| `POST /docs` | `{text, format?, name?, chunk_size?, overlap?}` or `{pdf_base64, ...}` → `doc_id`; `format` is `text` (default), `markdown` or `html`. Content-addressed, so re-uploading the same document is free. Kept in an in-memory LRU cache (`--max-docs`, default 32) |
+| `POST /docs` | `{text, format?, name?, chunk_size?, overlap?}` or `{pdf_base64, ...}` → `doc_id`; `format` is `text` (default), `markdown` or `html`. Content-addressed, so re-uploading the same document is free. Kept in an in-memory LRU cache (`--max-docs`, default 32), and on disk with `--index-dir` |
 | `GET /docs/{id}`, `GET /docs/{id}/chunks/{i}` | chunk count, format, section count and search method (`"search": "bm25"` or `"hybrid"`) / one chunk's text plus its `section` / `page` (for highlighting citations) |
 | `POST /ask` | `{question, doc_id \| doc_ids \| text, max_steps?}` → answer, citations with text, steps, token usage (same shape as the CLI's `--json`) |
 | `GET /ask/stream` | Server-Sent Events: `start`, one `step` per tool call as it happens, then `answer` (or `error`); `doc_id=...` or repeated `doc_ids=...` |

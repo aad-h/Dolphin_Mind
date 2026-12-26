@@ -4,7 +4,7 @@ Endpoints
   GET  /                            single-page web UI (static HTML/JS, no build step)
   GET  /health                      liveness + number of cached documents
   POST /docs                        upload text (optional ``name``, ``format`` markdown/html) or a
-                                    base64 PDF -> ``doc_id`` (content-addressed, cached in memory)
+                                    base64 PDF -> ``doc_id`` (content-addressed; in memory, on disk with --index-dir)
   GET  /docs/{doc_id}               chunk count and chunking parameters (corpora: member documents)
   GET  /docs/{doc_id}/chunks/{i}    one chunk's text (for highlighting citations)
   POST /ask                         run the ReAct agent, return answer + citations + steps; with
@@ -210,6 +210,8 @@ def create_app(
         out: dict = {"status": "ok", "docs": len(docs)}
         if cache is not None:
             out["cache"] = cache.stats()
+        if docs.index is not None:
+            out["index"] = docs.index.stats()
         return out
 
     @app.get("/traces")

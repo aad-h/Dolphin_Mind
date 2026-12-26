@@ -1,4 +1,8 @@
-"""In-memory, content-addressed cache of chunked documents (and corpora of them) for the HTTP service."""
+"""Content-addressed cache of chunked documents (and corpora of them) for the HTTP service.
+
+In memory by default; with an :class:`~dolphinmind.index_store.IndexStore` uploads and their
+chunk embeddings also persist on disk, so document ids keep working after a restart.
+"""
 
 from __future__ import annotations
 
@@ -9,7 +13,8 @@ from dataclasses import dataclass
 from typing import Any, Callable, List, Optional, Sequence, Union
 
 from ..agent.tools import AnyDoc, Corpus, Document
-from ..loaders import parse_document
+from ..index_store import IndexStore
+from ..loaders import Section, parse_document
 from ..retrieval import Retriever, SemanticRetriever, default_retriever
 
 
@@ -78,12 +83,21 @@ class DocStore:
     happen once. When more than ``max_docs`` are held the least recently used is dropped.
     Every document gets a BM25 index for ``search_doc``. ``embedder_factory`` (if given)
     returns an embedder, created on first use, that adds a semantic index (hybrid search).
+
+    With an ``index``, every upload's loaded content is saved to disk under its doc_id and
+    chunk embeddings are cached there (filed under ``embedder_id``, or the embedder's own
+    ``cache_id``). A doc_id missing from memory (evicted, or uploaded before a restart) is
+    then rebuilt from disk on :meth:`get` without re-parsing or re-embedding; corpus ids are
+    restored from their member ids.
     """
 
-    def __init__(self, max_docs: int = 32, embedder_factory: Optional[Callable[[], Any]] = None):
+    def __init__(self, max_docs: int = 32, embedder_factory: Optional[Callable[[], Any]] = None,
+                 index: Optional[IndexStore] = None, embedder_id: Optional[str] = None):
         if max_docs < 1:
             raise ValueError("max_docs must be >= 1")
         self.max_docs = max_docs
+        self.index = index
+        self._embedder_id = embedder_id
         self._embedder_factory = embedder_factory
         self._embedder: Any = None
         self._docs: "OrderedDict[str, StoredDoc]" = OrderedDict()
@@ -110,17 +124,46 @@ class DocStore:
                 if hit.name is None and name:
                     hit.name = name
                 return hit
+        restored = self._restore(key)
+        if restored is not None:
+            if restored.name is None and name:
+                restored.name = name
+            return restored
         # chunk / embed outside the lock: it can be slow for long books
+        content: Union[str, List[Section]]
         if fmt == "text":
-            if not isinstance(text, str):
-                text = text.decode("utf-8")
-            doc = Document(text, chunk_size=chunk_size, overlap=overlap)
+            content = text if isinstance(text, str) else text.decode("utf-8")
         else:
-            sections = parse_document(text, fmt)
-            if not any(sec.text.strip() for sec in sections):
+            content = parse_document(text, fmt)
+            if not any(sec.text.strip() for sec in content):
                 raise ValueError(f"no text found in the {fmt} document")
-            doc = Document.from_sections(sections, chunk_size=chunk_size, overlap=overlap)
+        stored = self._build(key, content, chunk_size, overlap, name, fmt)
+        if self.index is not None:
+            self.index.save_content(key, content, kind="document", name=name, format=fmt,
+                                    chunk_size=chunk_size, overlap=overlap)
+        return stored
+
+    def _build(self, key: str, content: Union[str, List[Section]], chunk_size: int, overlap: int,
+               name: Optional[str], fmt: str) -> StoredDoc:
+        doc = (Document(content, chunk_size=chunk_size, overlap=overlap) if isinstance(content, str)
+               else Document.from_sections(content, chunk_size=chunk_size, overlap=overlap))
         return self._insert(StoredDoc(key, doc, self._retriever().build(doc.chunks), name=name, format=fmt))
+
+    def _restore(self, key: str) -> Optional[StoredDoc]:
+        """Rebuild an entry saved in the index (``None`` without an index or a usable entry)."""
+        if self.index is None:
+            return None
+        saved = self.index.load_content(key)
+        if saved is None:
+            return None
+        content, meta = saved
+        try:
+            if meta.get("kind") == "corpus":
+                return self.combine([str(m) for m in meta["members"]])
+            return self._build(key, content, int(meta["chunk_size"]), int(meta["overlap"]),
+                               meta.get("name"), str(meta.get("format", "text")))
+        except (KeyError, TypeError, ValueError):  # damaged entry, or a member that is gone
+            return None
 
     def combine(self, doc_ids: Sequence[str]) -> StoredDoc:
         """A corpus over cached documents, searched and cited as one; cached under its own id.
@@ -149,14 +192,18 @@ class DocStore:
         names = [lab if labels.count(lab) == 1 else f"{lab} ({m.doc_id})" for lab, m in zip(labels, members)]
         first = members[0].doc
         corpus = Corpus([(n, _content(m.doc)) for n, m in zip(names, members)], first.chunk_size, first.overlap)
-        return self._insert(StoredDoc(key, corpus, self._retriever().build(corpus.chunks), members=ids))
+        stored = self._insert(StoredDoc(key, corpus, self._retriever().build(corpus.chunks), members=ids))
+        if self.index is not None:  # members' content is already on disk: remember only which ones
+            self.index.save_content(key, "", kind="corpus", members=ids)
+        return stored
 
     def _retriever(self) -> Retriever:
         semantic = None
         if self._embedder_factory is not None:
             if self._embedder is None:
                 self._embedder = self._embedder_factory()
-            semantic = SemanticRetriever(self._embedder)
+            semantic = (SemanticRetriever(self._embedder, cache=self.index, cache_id=self._embedder_id)
+                        if self.index is not None else SemanticRetriever(self._embedder))
         return default_retriever(semantic)
 
     def _insert(self, stored: StoredDoc) -> StoredDoc:
@@ -169,8 +216,10 @@ class DocStore:
         return stored
 
     def get(self, doc_id: str) -> Optional[StoredDoc]:
+        """A cached entry by id, rebuilt from the index when it is no longer in memory."""
         with self._lock:
             stored = self._docs.get(doc_id)
             if stored is not None:
                 self._docs.move_to_end(doc_id)
-            return stored
+                return stored
+        return self._restore(doc_id)

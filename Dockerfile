@@ -22,7 +22,9 @@ RUN pip install -r requirements-server.txt \
 
 COPY dolphinmind/ dolphinmind/
 
-RUN useradd --create-home --uid 10001 dolphin
+# /index is writable by the service user, so a named volume mounted there (with
+# DOLPHIN_INDEX_DIR=/index) persists uploads and embeddings across container restarts
+RUN useradd --create-home --uid 10001 dolphin && mkdir /index && chown dolphin /index
 USER dolphin
 
 EXPOSE 8000

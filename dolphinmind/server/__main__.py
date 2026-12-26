@@ -1,8 +1,9 @@
-"""``python -m dolphinmind.server [--host H] [--port P] [--semantic] [--trace] [--otel]``: serve the agent API."""
+"""``python -m dolphinmind.server [--port P] [--semantic] [--index-dir DIR] [--trace] [--otel]``: serve the API."""
 
 from __future__ import annotations
 
 import argparse
+import os
 from typing import Any, List, Optional
 
 
@@ -34,6 +35,24 @@ def otel_exporter() -> Any:
     return OpenTelemetryExporter(provider.get_tracer("dolphinmind"))
 
 
+MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+
+
+def build_store(args: argparse.Namespace) -> Any:
+    """The :class:`DocStore` the command line asks for (semantic index and on-disk index optional)."""
+    from ..index_store import IndexStore
+    from .store import DocStore
+
+    def embedder():
+        from sentence_transformers import SentenceTransformer
+
+        return SentenceTransformer(MODEL, device="cpu")
+
+    index = IndexStore(args.index_dir) if args.index_dir else None
+    return DocStore(max_docs=args.max_docs, embedder_factory=embedder if args.semantic else None,
+                    index=index, embedder_id=MODEL)
+
+
 def main(argv: Optional[List[str]] = None) -> None:
     p = argparse.ArgumentParser(prog="python -m dolphinmind.server",
                                 description="Serve the DolphinAgent HTTP API (key from DOLPHIN_API_KEY).")
@@ -43,6 +62,9 @@ def main(argv: Optional[List[str]] = None) -> None:
     p.add_argument("--semantic", action="store_true",
                    help="search_doc matches meaning as well as keywords (hybrid; loads sentence-transformers "
                         "all-MiniLM-L6-v2). Default: BM25 keyword search, no download")
+    p.add_argument("--index-dir", default=os.environ.get("DOLPHIN_INDEX_DIR") or None, metavar="DIR",
+                   help="persist uploads and chunk embeddings here so doc_ids survive restarts "
+                        "(default: DOLPHIN_INDEX_DIR; in memory only when unset)")
     p.add_argument("--cache-size", type=int, default=256,
                    help="answers kept in the response cache (0 disables it; default: 256)")
     p.add_argument("--cache-ttl", type=float, default=None, help="seconds before a cached answer expires")
@@ -61,14 +83,8 @@ def main(argv: Optional[List[str]] = None) -> None:
     from ..agent.tracing import Tracer
     from .app import create_app
     from .cache import ResponseCache
-    from .store import DocStore
 
-    def embedder():
-        from sentence_transformers import SentenceTransformer
-
-        return SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2", device="cpu")
-
-    store = DocStore(max_docs=args.max_docs, embedder_factory=embedder if args.semantic else None)
+    store = build_store(args)
     cache = ResponseCache(args.cache_size, ttl=args.cache_ttl) if args.cache_size else None
     tracer = Tracer(exporters=[otel_exporter()] if args.otel else None) if (args.trace or args.otel) else None
     uvicorn.run(create_app(store=store, cache=cache, tracer=tracer), host=args.host, port=args.port)
