@@ -55,6 +55,14 @@
   #chunk { font-family: var(--mono); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere;
            max-height: 420px; overflow: auto; }
   mark { background: var(--mark); color: inherit; }
+  button.secondary { background: transparent; color: var(--accent); border: 1px solid var(--accent); }
+  #thread { list-style: none; margin: 0; padding: 0; }
+  #thread li { padding: 8px 0; border-bottom: 1px solid var(--border); }
+  #thread li:last-child { border-bottom: 0; }
+  .turn-q { font-weight: 600; overflow-wrap: anywhere; }
+  .turn-q .num { color: var(--muted); font-weight: 400; margin-right: 6px; }
+  .turn-rw { color: var(--muted); font-size: 12px; font-style: italic; overflow-wrap: anywhere; }
+  .turn-a { overflow-wrap: anywhere; margin-top: 2px; }
 </style>
 </head>
 <body>
@@ -85,8 +93,14 @@
       <div class="row">
         <label class="muted">max steps <input type="number" id="max_steps" value="6" min="1" max="20" style="width:70px"></label>
         <button id="ask" disabled>Ask</button>
+        <button id="new-thread" class="secondary" disabled>New conversation</button>
       </div>
       <div class="status" id="ask-status"></div>
+    </section>
+    <section id="thread-box" hidden>
+      <h2>Conversation</h2>
+      <p class="muted">Follow-up questions ("where was he born?") are rewritten into standalone ones from these turns.</p>
+      <ol id="thread"></ol>
     </section>
   </div>
   <div>
@@ -110,7 +124,7 @@
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
-const state = { docId: null, source: null, answer: "", pdf: null };
+const state = { docId: null, source: null, answer: "", pdf: null, sessionId: null, turns: 0 };
 const FORMAT_BY_EXT = { md: "markdown", markdown: "markdown", html: "html", htm: "html", pdf: "pdf" };
 
 function setStatus(id, msg, kind) {
@@ -178,12 +192,12 @@ $("upload").addEventListener("click", async () => {
   }
 });
 
-function chip(cid, label) {
+function chip(cid, label, docId) {
   const b = document.createElement("span");
   b.className = "chip";
   b.textContent = "chunk " + cid + (label ? " | " + label : "");
   b.dataset.chunk = cid;
-  b.addEventListener("click", () => showChunk(cid));
+  b.addEventListener("click", () => showChunk(cid, docId));
   return b;
 }
 
@@ -237,14 +251,16 @@ function highlight(el, text, answer) {
   if (first) first.scrollIntoView({ block: "nearest" });
 }
 
-async function showChunk(cid) {
-  if (!state.docId) return;
+// docId: the document a citation belongs to (earlier turns may have asked another one).
+async function showChunk(cid, docId) {
+  docId = docId || state.docId;
+  if (!docId) return;
   document.querySelectorAll(".chip").forEach((c) => c.classList.toggle("active", +c.dataset.chunk === cid));
   $("chunk-box").hidden = false;
   $("chunk-title").textContent = "Chunk " + cid;
   $("chunk").textContent = "Loading…";
   try {
-    const r = await fetch(`docs/${encodeURIComponent(state.docId)}/chunks/${cid}`);
+    const r = await fetch(`docs/${encodeURIComponent(docId)}/chunks/${cid}`);
     if (!r.ok) throw new Error(await errorText(r));
     const body = await r.json();
     const where = [body.section, body.page != null ? "p. " + body.page : null].filter(Boolean).join(", ");
@@ -271,6 +287,45 @@ function showAnswer(res) {
   if (res.citations.length) showChunk(res.citations[0].chunk_id);
 }
 
+// One answered turn in the conversation list: question, its standalone rewrite, answer, citations.
+function addTurn(res) {
+  $("thread-box").hidden = false;
+  const li = document.createElement("li");
+  const q = document.createElement("div");
+  q.className = "turn-q";
+  const num = document.createElement("span");
+  num.className = "num";
+  num.textContent = (res.turn || ++state.turns) + ".";
+  q.append(num, res.rewrite ? res.rewrite.question : "");
+  li.append(q);
+  if (res.rewrite && res.rewrite.rewritten) {
+    const rw = document.createElement("div");
+    rw.className = "turn-rw";
+    rw.textContent = "→ " + res.rewrite.standalone;
+    li.append(rw);
+  }
+  const a = document.createElement("div");
+  a.className = "turn-a";
+  a.append(res.answer || "(no answer)", " ");
+  res.citations.forEach((c) => a.append(chip(c.chunk_id, null, res.doc_id)));
+  li.append(a);
+  $("thread").append(li);
+}
+
+function resetThread() {
+  state.sessionId = null;
+  state.turns = 0;
+  $("thread").textContent = "";
+  $("thread-box").hidden = true;
+  $("new-thread").disabled = true;
+}
+
+$("new-thread").addEventListener("click", () => {
+  if (state.sessionId) fetch(`sessions/${encodeURIComponent(state.sessionId)}`, { method: "DELETE" }).catch(() => {});
+  resetThread();
+  setStatus("ask-status", "Started a new conversation.");
+});
+
 function finish(msg, kind) {
   if (state.source) state.source.close();
   state.source = null;
@@ -289,17 +344,32 @@ $("ask").addEventListener("click", () => {
   $("ask").disabled = true;
   setStatus("ask-status", "Thinking…");
   const params = new URLSearchParams({ doc_id: state.docId, question, max_steps: $("max_steps").value });
+  if (state.sessionId) params.set("session_id", state.sessionId);
+  else params.set("start_session", "true");
   const t0 = performance.now();
   const es = new EventSource("ask/stream?" + params);
   state.source = es;
+  es.addEventListener("start", (e) => {
+    const start = JSON.parse(e.data);
+    if (start.session_id) { state.sessionId = start.session_id; $("new-thread").disabled = false; }
+  });
+  es.addEventListener("rewrite", (e) => {
+    const rw = JSON.parse(e.data);
+    if (rw.rewritten) setStatus("ask-status", "Thinking… (searching for: " + rw.standalone + ")");
+  });
   es.addEventListener("step", (e) => addStep(JSON.parse(e.data)));
   es.addEventListener("answer", (e) => {
-    showAnswer(JSON.parse(e.data));
+    const res = JSON.parse(e.data);
+    showAnswer(res);
+    addTurn(res);
+    $("question").value = "";
     finish(`Done in ${((performance.now() - t0) / 1000).toFixed(1)}s.`, "ok");
   });
   es.addEventListener("error", (e) => {
     // server-sent "error" events carry a detail; a bare error is a dropped connection or a 4xx
-    const detail = e.data ? JSON.parse(e.data).detail : "connection failed (unknown doc? re-upload it)";
+    const detail = e.data ? JSON.parse(e.data).detail
+      : state.sessionId ? "connection failed (unknown doc or expired conversation? re-upload it or start a new conversation)"
+      : "connection failed (unknown doc? re-upload it)";
     finish("Error: " + detail, "err");
   });
 });

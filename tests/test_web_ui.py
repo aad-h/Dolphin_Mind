@@ -13,6 +13,7 @@ pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient  # noqa: E402
 
 from dolphinmind.agent import Document, ScriptedLLM  # noqa: E402
+from dolphinmind.agent.conversation import LexicalRewriter  # noqa: E402
 from dolphinmind.evaluation import NEEDLES, insert_needle, make_haystack  # noqa: E402
 from dolphinmind.server import create_app  # noqa: E402
 from dolphinmind.server.app import STATIC_DIR  # noqa: E402
@@ -45,9 +46,11 @@ def test_page_is_self_contained_and_calls_existing_routes():
     assert "import(" not in page
     # relative URLs, so the UI also works when the API is mounted under a path prefix
     assert 'fetch("docs"' in page and "new EventSource(\"ask/stream?\"" in page
-    assert "fetch(`docs/${encodeURIComponent(state.docId)}/chunks/${cid}`)" in page
+    assert "fetch(`docs/${encodeURIComponent(docId)}/chunks/${cid}`)" in page
+    assert "fetch(`sessions/${encodeURIComponent(state.sessionId)}`, { method: \"DELETE\" })" in page
+    assert 'params.set("session_id", state.sessionId)' in page and 'params.set("start_session", "true")' in page
     paths = TestClient(create_app()).get("/openapi.json").json()["paths"]
-    assert {"/docs", "/ask/stream", "/docs/{doc_id}/chunks/{chunk_id}"} <= set(paths)
+    assert {"/docs", "/ask/stream", "/docs/{doc_id}/chunks/{chunk_id}", "/sessions/{session_id}"} <= set(paths)
     # model output and document text are untrusted: never rendered as HTML
     assert "innerHTML" not in page and "insertAdjacentHTML" not in page and "document.write" not in page
 
@@ -119,6 +122,49 @@ def test_browser_upload_ask_stream_and_click_citation(browser_page):
         # "[chunk N]" markers in observations are clickable too
         page.locator("#steps .chip").first.click()
         assert page.locator(f"#citations .chip.active[data-chunk='{CID}']").count() == 1
+    assert errors == []
+
+
+def test_browser_thread_view_keeps_turns_and_rewrites_follow_ups(browser_page):
+    page, errors = browser_page
+    app = create_app(llm_factory=lambda: ScriptedLLM(REPLIES), rewriter_factory=LexicalRewriter)
+    with _serve(app) as url:
+        page.goto(url)
+        page.fill("#text", BOOK)
+        page.click("#upload")
+        page.wait_for_selector("#doc-status.ok")
+        assert page.is_hidden("#thread-box") and page.is_disabled("#new-thread")
+
+        page.fill("#question", "What is the authentication code?")
+        page.press("#question", "Enter")
+        page.wait_for_selector("#ask-status.ok")
+        turns = page.locator("#thread li")
+        assert turns.count() == 1 and page.input_value("#question") == ""
+        assert page.text_content("#thread li .turn-q") == "1.What is the authentication code?"
+        assert page.is_enabled("#new-thread")
+        session_id = page.evaluate("state.sessionId")
+        assert app.state.sessions.get(session_id) is not None
+
+        page.fill("#question", "and it?")  # a follow-up: rewritten from the first turn
+        page.click("#ask")
+        page.wait_for_function("document.querySelectorAll('#thread li').length === 2")
+        second = turns.nth(1)
+        assert second.locator(".turn-rw").text_content() == \
+            "→ and it? (follow-up to: What is the authentication code?)"
+        assert second.locator(".turn-a").text_content().startswith("ALPHA7392BETA")
+        assert page.evaluate("state.sessionId") == session_id
+        assert app.state.sessions.get(session_id).n_turns == 2
+        # citation chips in the thread open their chunk
+        page.locator("#thread .chip").first.click()
+        page.wait_for_selector("#chunk mark")
+        assert page.text_content("#chunk-title") == f"Chunk {CID}"
+
+        page.click("#new-thread")
+        assert page.is_hidden("#thread-box") and turns.count() == 0
+        deadline = time.time() + 5
+        while app.state.sessions.get(session_id) is not None:  # the old session is deleted server-side
+            assert time.time() < deadline
+            time.sleep(0.02)
     assert errors == []
 
 
