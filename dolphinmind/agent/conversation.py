@@ -165,9 +165,10 @@ class Conversation:
     turns: List[Turn] = field(default_factory=list)
     created: float = 0.0
     updated: float = 0.0
+    n_turns: int = 0  # all turns ever recorded, including ones dropped beyond max_turns
 
     def to_dict(self) -> dict:
-        return {"session_id": self.session_id, "turns": [t.to_dict() for t in self.turns]}
+        return {"session_id": self.session_id, "n_turns": self.n_turns, "turns": [t.to_dict() for t in self.turns]}
 
 
 class SessionStore:
@@ -223,17 +224,18 @@ class SessionStore:
         with self._lock:
             return list(conv.turns)
 
-    def append(self, session_id: str, turn: Turn) -> bool:
-        """Record a turn; ``False`` if the session vanished (expired or evicted) meanwhile."""
+    def append(self, session_id: str, turn: Turn) -> Optional[int]:
+        """Record a turn and return its 1-based number; ``None`` if the session vanished meanwhile."""
         with self._lock:
             conv = self._data.get(session_id)
             if conv is None:
-                return False
+                return None
             conv.turns.append(turn)
             del conv.turns[:-self.max_turns]
+            conv.n_turns += 1
             conv.updated = self._clock()
             self._data.move_to_end(session_id)
-            return True
+            return conv.n_turns
 
     def delete(self, session_id: str) -> bool:
         with self._lock:

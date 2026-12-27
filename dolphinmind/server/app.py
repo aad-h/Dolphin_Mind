@@ -9,8 +9,12 @@ Endpoints
   GET  /docs/{doc_id}/chunks/{i}    one chunk's text (for highlighting citations)
   POST /ask                         run the ReAct agent, return answer + citations + steps; with
                                     ``doc_ids`` it searches several uploaded documents as one corpus
-  GET  /ask/stream                  same, as Server-Sent Events: one ``step`` event per tool
-                                    call, then ``answer`` (or ``error``)
+  GET  /ask/stream                  same, as Server-Sent Events: ``start``, ``rewrite`` (in a
+                                    session), one ``step`` event per tool call, then ``answer``
+                                    (or ``error``)
+  POST /sessions                    start a conversation -> ``session_id``
+  GET  /sessions/{session_id}       the conversation's turns (question, standalone rewrite, answer)
+  DELETE /sessions/{session_id}     forget a conversation
   GET  /traces                      recent traces (span trees) when tracing is on
   GET  /traces/{trace_id}           one trace
 
@@ -19,6 +23,12 @@ document (case/whitespace-insensitive, same ``max_steps``) are answered from mem
 ``"cached": true``. With a :class:`~dolphinmind.agent.tracing.Tracer`, every question is a
 ``server.ask`` trace wrapping the agent's ``agent.run`` / ``llm.chat`` / ``tool.*`` spans and
 the response carries its ``trace_id``.
+
+Conversations: ``/ask`` and ``/ask/stream`` take a ``session_id`` (from ``POST /sessions`` or
+``start_session``). Follow-ups are rewritten into standalone questions from the session's
+earlier turns before the agent runs (one extra model call, none for the first question); the
+response carries ``session_id``, ``turn`` and ``rewrite`` ({question, standalone, rewritten}).
+The agent and the cache only ever see the standalone question.
 
 The chat backend comes from ``llm_factory``, called once per question so that stateful
 backends (``ScriptedLLM``) and per-query token usage stay isolated. The default builds an
@@ -41,6 +51,7 @@ from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel, Field, model_validator
 
 from ..agent.cli import result_to_dict, step_to_dict
+from ..agent.conversation import LLMRewriter, Rewrite, Rewriter, SessionStore, Turn
 from ..agent.llm import LLM, LLMError, OpenAICompatLLM
 from ..agent.react import AgentResult, ReActAgent, Step
 from ..agent.tools import Toolbox, chunk_location
@@ -86,11 +97,16 @@ class AskIn(BaseModel):
                                          description="several ids from POST /docs, searched as one corpus")
     text: Optional[str] = Field(None, description="inline document (uploaded and cached on the fly)")
     max_steps: int = Field(6, ge=1, le=MAX_STEPS_LIMIT)
+    session_id: Optional[str] = Field(None, max_length=64,
+                                      description="continue a conversation: follow-ups are rewritten from its history")
+    start_session: bool = Field(False, description="start a new conversation with this question")
 
     @model_validator(mode="after")
     def _one_source(self) -> "AskIn":
         if sum(x is not None for x in (self.doc_id, self.doc_ids, self.text)) != 1:
             raise ValueError("give exactly one of doc_id, doc_ids or text")
+        if self.start_session and self.session_id is not None:
+            raise ValueError("give session_id or start_session, not both")
         return self
 
 
@@ -108,11 +124,15 @@ def create_app(
     max_doc_chars: int = 5_000_000,
     cache: Optional[ResponseCache] = None,
     tracer: Optional[Tracer] = None,
+    sessions: Optional[SessionStore] = None,
+    rewriter_factory: Optional[Callable[[], Rewriter]] = None,
 ) -> FastAPI:
     """Build the service. Pass a ``ScriptedLLM`` factory (and a ``DocStore``) in tests.
 
     ``cache`` enables answer caching and ``tracer`` enables per-question traces; both are
-    off by default.
+    off by default. ``sessions`` holds conversations (a default in-memory store if omitted);
+    ``rewriter_factory`` builds the follow-up rewriter for each question that has history
+    (default: an :class:`LLMRewriter` over a fresh ``llm_factory()`` backend).
     """
     app = FastAPI(title="DolphinAgent", version="0.1.0",
                   description="Tool-using research agent over long documents.")
@@ -120,6 +140,8 @@ def create_app(
     app.state.store = docs
     app.state.cache = cache
     app.state.tracer = tracer
+    convs = sessions if sessions is not None else SessionStore()
+    app.state.sessions = convs
 
     def add_doc(text: Union[str, bytes], chunk_size: int = 256, overlap: int = 64, name: Optional[str] = None,
                 fmt: str = "text") -> StoredDoc:
@@ -149,6 +171,53 @@ def create_app(
         if stored is None:
             raise HTTPException(404, f"unknown doc_id {doc_id!r}; upload it with POST /docs")
         return stored
+
+    def open_session(session_id: Optional[str], start: bool) -> Optional[str]:
+        """The conversation to use (new one if ``start``); 404 for an unknown or expired id."""
+        if start:
+            return convs.create().session_id
+        if session_id is not None and convs.get(session_id) is None:
+            raise HTTPException(404, f"unknown or expired session_id {session_id!r}; start a new one")
+        return session_id
+
+    def rewrite(session_id: Optional[str], question: str) -> Rewrite:
+        """The standalone form of ``question`` given the session's history (never raises)."""
+        history = convs.history(session_id) if session_id is not None else None
+        if not history:
+            return Rewrite(question.strip(), question.strip())
+        with maybe_span(tracer, "server.rewrite", session_id=session_id, question=question) as span:
+            llm: Optional[LLM] = None
+            try:
+                if rewriter_factory is not None:
+                    rewriter: Rewriter = rewriter_factory()
+                else:
+                    llm = llm_factory()
+                    rewriter = LLMRewriter(llm)
+                rw = rewriter.rewrite(question, history)
+            except Exception as e:  # noqa: BLE001 - a broken rewriter must not fail the question
+                rw = Rewrite(question.strip(), question.strip(), error=f"{type(e).__name__}: {e}")
+            finally:
+                close = getattr(llm, "close", None)
+                if callable(close):
+                    close()
+            if span is not None:
+                span.set(standalone=rw.standalone, rewritten=rw.rewritten)
+        return rw
+
+    def converse(stored: StoredDoc, question: str, max_steps: int, session_id: Optional[str],
+                 on_step: Optional[Callable[[dict], None]] = None,
+                 on_rewrite: Optional[Callable[[dict], None]] = None) -> dict:
+        """Rewrite a follow-up, answer the standalone question and record the turn."""
+        if session_id is None:
+            return run_agent(stored, question, max_steps, on_step)
+        rw = rewrite(session_id, question)
+        if on_rewrite is not None:
+            on_rewrite(rw.to_dict())
+        out = run_agent(stored, rw.standalone, max_steps, on_step)
+        turn = Turn(rw.question, rw.standalone, out["answer"], [c["chunk_id"] for c in out["citations"]],
+                    stored.doc_id)
+        out.update(session_id=session_id, rewrite=rw.to_dict(), turn=convs.append(session_id, turn))
+        return out
 
     def run_agent(stored: StoredDoc, question: str, max_steps: int,
                   on_step: Optional[Callable[[dict], None]] = None) -> dict:
@@ -207,7 +276,7 @@ def create_app(
 
     @app.get("/health")
     def health() -> dict:
-        out: dict = {"status": "ok", "docs": len(docs)}
+        out: dict = {"status": "ok", "docs": len(docs), "sessions": len(convs)}
         if cache is not None:
             out["cache"] = cache.stats()
         if docs.index is not None:
@@ -227,6 +296,24 @@ def create_app(
         if root is None:
             raise HTTPException(404, f"unknown trace_id {trace_id!r}")
         return root.to_dict()
+
+    @app.post("/sessions")
+    def new_session() -> dict:
+        return {"session_id": convs.create().session_id}
+
+    @app.get("/sessions/{session_id}")
+    def get_session(session_id: str) -> dict:
+        conv = convs.get(session_id)
+        turns = convs.history(session_id) if conv is not None else None
+        if conv is None or turns is None:
+            raise HTTPException(404, f"unknown or expired session_id {session_id!r}")
+        return {"session_id": session_id, "n_turns": conv.n_turns, "turns": [t.to_dict() for t in turns]}
+
+    @app.delete("/sessions/{session_id}")
+    def delete_session(session_id: str) -> dict:
+        if not convs.delete(session_id):
+            raise HTTPException(404, f"unknown or expired session_id {session_id!r}")
+        return {"deleted": session_id}
 
     @app.post("/docs")
     def upload(body: DocIn) -> dict:
@@ -265,8 +352,9 @@ def create_app(
             stored = get_corpus(body.doc_ids)
         else:
             stored = get_doc(body.doc_id) if body.doc_id is not None else add_doc(body.text or "")
+        session_id = open_session(body.session_id, body.start_session)
         try:
-            return run_agent(stored, body.question, body.max_steps)
+            return converse(stored, body.question, body.max_steps, session_id)
         except (LLMError, RuntimeError) as e:
             raise HTTPException(502, f"model backend error: {e}") from e
 
@@ -276,21 +364,29 @@ def create_app(
         doc_ids: Optional[List[str]] = Query(None, description="repeat to search several documents"),
         question: str = Query(min_length=1),
         max_steps: int = Query(6, ge=1, le=MAX_STEPS_LIMIT),
+        session_id: Optional[str] = Query(None, max_length=64, description="continue a conversation"),
+        start_session: bool = Query(False, description="start a new conversation with this question"),
     ) -> StreamingResponse:
         if (doc_id is None) == (not doc_ids):
             raise HTTPException(422, "give exactly one of doc_id or doc_ids")
+        if start_session and session_id is not None:
+            raise HTTPException(422, "give session_id or start_session, not both")
         if doc_ids and len(doc_ids) > MAX_CORPUS_DOCS:
             raise HTTPException(422, f"at most {MAX_CORPUS_DOCS} doc_ids")
         stored = get_doc(doc_id) if doc_id is not None else get_corpus(doc_ids or [])  # errors before streaming
         doc_id = stored.doc_id
+        session_id = open_session(session_id, start_session)
         events: "queue.Queue[Optional[str]]" = queue.Queue()
 
         def worker() -> None:
             def on_step(step: dict) -> None:
                 events.put(_sse("step", step))
 
+            def on_rewrite(rw: dict) -> None:
+                events.put(_sse("rewrite", rw))
+
             try:
-                events.put(_sse("answer", run_agent(stored, question, max_steps, on_step)))
+                events.put(_sse("answer", converse(stored, question, max_steps, session_id, on_step, on_rewrite)))
             except (LLMError, RuntimeError) as e:
                 events.put(_sse("error", {"detail": f"model backend error: {e}"}))
             except Exception as e:  # noqa: BLE001 - report instead of hanging the stream
@@ -299,7 +395,10 @@ def create_app(
                 events.put(None)
 
         def stream() -> Iterator[str]:
-            yield _sse("start", {"doc_id": doc_id, "question": question, "max_steps": max_steps})
+            start: dict = {"doc_id": doc_id, "question": question, "max_steps": max_steps}
+            if session_id is not None:
+                start["session_id"] = session_id
+            yield _sse("start", start)
             threading.Thread(target=worker, daemon=True).start()
             while (item := events.get()) is not None:
                 yield item

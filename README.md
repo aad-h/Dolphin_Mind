@@ -251,10 +251,11 @@ highlighted. It is one static HTML file with no build step or external assets.
 | `GET /` | single-page web UI (upload, ask, live steps, clickable citations) |
 | `POST /docs` | `{text, format?, name?, chunk_size?, overlap?}` or `{pdf_base64, ...}` → `doc_id`; `format` is `text` (default), `markdown` or `html`. Content-addressed, so re-uploading the same document is free. Kept in an in-memory LRU cache (`--max-docs`, default 32), and on disk with `--index-dir` |
 | `GET /docs/{id}`, `GET /docs/{id}/chunks/{i}` | chunk count, format, section count and search method (`"search": "bm25"` or `"hybrid"`) / one chunk's text plus its `section` / `page` (for highlighting citations) |
-| `POST /ask` | `{question, doc_id \| doc_ids \| text, max_steps?}` → answer, citations with text, steps, token usage (same shape as the CLI's `--json`) |
-| `GET /ask/stream` | Server-Sent Events: `start`, one `step` per tool call as it happens, then `answer` (or `error`); `doc_id=...` or repeated `doc_ids=...` |
+| `POST /ask` | `{question, doc_id \| doc_ids \| text, max_steps?, session_id? \| start_session?}` → answer, citations with text, steps, token usage (same shape as the CLI's `--json`); in a conversation also `session_id`, `turn` and `rewrite` |
+| `GET /ask/stream` | Server-Sent Events: `start`, `rewrite` (in a conversation), one `step` per tool call as it happens, then `answer` (or `error`); `doc_id=...` or repeated `doc_ids=...`, plus optional `session_id=...` / `start_session=true` |
+| `POST /sessions`, `GET /sessions/{id}`, `DELETE /sessions/{id}` | start a conversation / its turns (question, standalone rewrite, answer, citations) / forget it |
 | `GET /traces`, `GET /traces/{id}` | recent span trees / one trace (with `--trace`) |
-| `GET /health` | liveness, cached document count, response-cache stats |
+| `GET /health` | liveness, cached document and conversation counts, response-cache stats |
 
 **Markdown, HTML and PDF uploads.** With `"format": "markdown"` or `"html"`, or a PDF sent
 as `pdf_base64`, the document is split at headings / pages (the same loaders as the CLI), the
@@ -272,6 +273,27 @@ Each question gets a fresh LLM client and toolbox, so citations and token usage 
 leak between requests; backend failures return HTTP 502. In code, `create_app(llm_factory=...)`
 accepts any backend (tests use `ScriptedLLM`).
 
+**Conversations.** Start one with `"start_session": true` (or `POST /sessions`) and pass the
+returned `session_id` with each follow-up. Before the agent runs, a follow-up like "where was
+he born?" is rewritten into a standalone question ("Where was Abbot Elric born?") from the
+session's last turns, at the cost of one extra model call (none for the first question). The
+agent, the citations and the response cache only ever see the standalone question, and the
+response's `rewrite` shows `{question, standalone, rewritten}`. If the rewrite call fails the
+original question is used and `rewrite.error` says why. Sessions live in memory under random
+server-generated ids (`--max-sessions 1024`, forgotten after `--session-ttl 3600` idle
+seconds, last 20 turns kept); an unknown or expired id returns 404. In code,
+`create_app(rewriter_factory=LexicalRewriter)` swaps in a model-free rewriter that appends the
+previous question to follow-ups instead.
+
+```bash
+curl -s localhost:8000/ask -H 'content-type: application/json' \
+     -d '{"doc_id": "2cde0372ff5c1625", "question": "Who founded the abbey?", "start_session": true}'
+# -> {..., "session_id": "Qm9...", "turn": 1}
+curl -s localhost:8000/ask -H 'content-type: application/json' \
+     -d '{"doc_id": "2cde0372ff5c1625", "question": "Where was he born?", "session_id": "Qm9..."}'
+# -> {..., "rewrite": {"standalone": "Where was <founder> born?", "rewritten": true}, "turn": 2}
+```
+
 **Response cache.** Answers are cached in memory (LRU, `--cache-size 256` by default,
 `--cache-size 0` to disable, `--cache-ttl SECONDS` to expire them). The key is the
 content-addressed `doc_id`, the question (case- and whitespace-insensitive) and
@@ -281,7 +303,8 @@ backend errors. `GET /health` reports hit/miss counts.
 
 **Tracing.** `--trace` records every question as a span tree:
 `server.ask` → `agent.run` → `llm.chat` (backend, model, prompt/completion tokens) and
-`tool.<name>` (args, newly shown chunks, errors), each with wall-clock timings.
+`tool.<name>` (args, newly shown chunks, errors), each with wall-clock timings; follow-up
+rewrites in a conversation are recorded as their own `server.rewrite` traces.
 Responses carry a `trace_id`; `GET /traces` lists recent traces and `GET /traces/{id}`
 returns one. `--otel` additionally replays each trace into OpenTelemetry: to an OTLP
 collector (Jaeger, Langfuse, Honeycomb, ...) when `OTEL_EXPORTER_OTLP_ENDPOINT` is set,
@@ -549,8 +572,9 @@ dolphinmind/
   index_store.py   # persistent content-addressed cache of chunk embeddings and loaded documents
   agent/           # DolphinAgent: LLM backends, tools, ReAct loop with citations,
                    # parallel planner/worker/verifier multi-agent, token/cost budgets,
-                   # tracing (in-memory spans + OpenTelemetry export), CLI
-  server/          # FastAPI service: document + response caches, /ask, SSE /ask/stream, /traces
+                   # tracing (in-memory spans + OpenTelemetry export), follow-up rewriting
+                   # and conversation sessions, CLI
+  server/          # FastAPI service: document + response caches, /ask, SSE /ask/stream, sessions, /traces
   eval/            # benchmark JSONL schema, synthetic question generator, metrics + bootstrap CIs,
                    # paired significance tests, error analysis, charts, system comparison runner, ablation grid
 run_benchmark.py   # reproduces the results table

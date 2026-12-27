@@ -58,7 +58,7 @@ def _events(body: str):
 
 def test_health_upload_and_chunk_lookup():
     client, _ = _client()
-    assert client.get("/health").json() == {"status": "ok", "docs": 0}
+    assert client.get("/health").json() == {"status": "ok", "docs": 0, "sessions": 0}
     r = client.post("/docs", json={"text": BOOK})
     assert r.status_code == 200
     info = r.json()

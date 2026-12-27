@@ -68,6 +68,10 @@ def main(argv: Optional[List[str]] = None) -> None:
     p.add_argument("--cache-size", type=int, default=256,
                    help="answers kept in the response cache (0 disables it; default: 256)")
     p.add_argument("--cache-ttl", type=float, default=None, help="seconds before a cached answer expires")
+    p.add_argument("--max-sessions", type=int, default=1024,
+                   help="conversations kept in memory for follow-up questions (default: 1024)")
+    p.add_argument("--session-ttl", type=float, default=3600.0,
+                   help="seconds of inactivity before a conversation is forgotten (default: 3600)")
     p.add_argument("--trace", action="store_true", help="record per-question traces (GET /traces)")
     p.add_argument("--otel", action="store_true",
                    help="also export traces to OpenTelemetry (OTLP if OTEL_EXPORTER_OTLP_ENDPOINT is set, "
@@ -77,9 +81,14 @@ def main(argv: Optional[List[str]] = None) -> None:
         p.error("--cache-size must be >= 0")
     if args.cache_ttl is not None and args.cache_ttl <= 0:
         p.error("--cache-ttl must be > 0")
+    if args.max_sessions < 1:
+        p.error("--max-sessions must be >= 1")
+    if args.session_ttl <= 0:
+        p.error("--session-ttl must be > 0")
 
     import uvicorn
 
+    from ..agent.conversation import SessionStore
     from ..agent.tracing import Tracer
     from .app import create_app
     from .cache import ResponseCache
@@ -87,7 +96,9 @@ def main(argv: Optional[List[str]] = None) -> None:
     store = build_store(args)
     cache = ResponseCache(args.cache_size, ttl=args.cache_ttl) if args.cache_size else None
     tracer = Tracer(exporters=[otel_exporter()] if args.otel else None) if (args.trace or args.otel) else None
-    uvicorn.run(create_app(store=store, cache=cache, tracer=tracer), host=args.host, port=args.port)
+    sessions = SessionStore(max_sessions=args.max_sessions, ttl=args.session_ttl)
+    uvicorn.run(create_app(store=store, cache=cache, tracer=tracer, sessions=sessions),
+                host=args.host, port=args.port)
 
 
 if __name__ == "__main__":

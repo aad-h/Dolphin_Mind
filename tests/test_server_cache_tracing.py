@@ -177,3 +177,18 @@ def test_server_cli_flags(monkeypatch):
     assert seen["app"].state.cache is None and seen["app"].state.tracer is None
     with pytest.raises(SystemExit):
         srv.main(["--cache-size", "-1"])
+
+
+def test_server_cli_session_flags(monkeypatch):
+    import uvicorn
+
+    from dolphinmind.server import __main__ as srv
+
+    seen = {}
+    monkeypatch.setattr(uvicorn, "run", lambda app, host, port: seen.update(app=app))
+    srv.main(["--max-sessions", "7", "--session-ttl", "60"])
+    sessions = seen["app"].state.sessions
+    assert sessions.max_sessions == 7 and sessions.ttl == 60
+    for bad in (["--max-sessions", "0"], ["--session-ttl", "0"]):
+        with pytest.raises(SystemExit):
+            srv.main(bad)

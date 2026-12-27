@@ -124,9 +124,9 @@ def test_session_store_lifecycle():
     a = store.create()
     assert len(a.session_id) >= 16 and store.get(a.session_id) is a
     for i in range(5):
-        assert store.append(a.session_id, Turn(f"q{i}", f"q{i}", f"a{i}"))
+        assert store.append(a.session_id, Turn(f"q{i}", f"q{i}", f"a{i}")) == i + 1
     assert [t.question for t in store.history(a.session_id)] == ["q2", "q3", "q4"]
-    assert a.to_dict()["turns"][0] == {"question": "q2", "standalone": "q2", "answer": "a2",
+    assert a.to_dict()["n_turns"] == 5 and a.to_dict()["turns"][0] == {"question": "q2", "standalone": "q2", "answer": "a2",
                                        "citations": [], "doc_id": None}
     # idle sessions expire; appending refreshes the clock
     clock.t = 9
@@ -135,7 +135,7 @@ def test_session_store_lifecycle():
     assert store.get(a.session_id) is not None
     clock.t = 29
     assert store.get(a.session_id) is None and store.history(a.session_id) is None
-    assert not store.append(a.session_id, Turn("q", "q", "a"))
+    assert store.append(a.session_id, Turn("q", "q", "a")) is None
     # LRU eviction beyond max_sessions
     b, c = store.create(), store.create()
     store.get(b.session_id)
