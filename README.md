@@ -302,7 +302,8 @@ counting until it ends), and can rate-limit each client with a token bucket
 (`--rate-limit 60 --rate-burst 10` requests per minute, 429 with `Retry-After`;
 `--trust-forwarded` counts by `X-Forwarded-For` behind a proxy). Set `DOLPHIN_SERVER_TOKEN`
 to require `Authorization: Bearer <token>` on every endpoint except `/` and `/health`
-(`/ask/stream` also takes `?access_token=` because `EventSource` cannot send headers); the
+(`/ask/stream` also takes `?access_token=` because `EventSource` cannot send headers; the web
+UI asks for the token when `/health` says one is needed and keeps it for the tab only); the
 token is read only from the environment, and the server warns when it binds a public address
 without one. `GET /health` reports the limits, questions in flight and rejection counts.
 `--json-logs` replaces uvicorn's text logs with one JSON object per line: a `request` record per

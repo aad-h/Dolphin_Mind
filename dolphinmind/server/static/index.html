@@ -28,7 +28,7 @@
   section { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px; }
   section + section { margin-top: 16px; }
   h2 { margin: 0 0 10px; font-size: 14px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
-  textarea, input[type=text], input[type=number] {
+  textarea, input[type=text], input[type=number], input[type=password] {
     width: 100%; padding: 8px; border: 1px solid var(--border); border-radius: 6px;
     background: var(--bg); color: var(--text); font: inherit; }
   textarea { min-height: 120px; resize: vertical; font-family: var(--mono); font-size: 13px; }
@@ -72,6 +72,15 @@
 </header>
 <main>
   <div>
+    <section id="auth-box" hidden>
+      <h2>Access token</h2>
+      <p class="muted">This server requires a bearer token (its <code>DOLPHIN_SERVER_TOKEN</code>). It is kept in this tab only.</p>
+      <div class="row">
+        <input type="password" id="token" placeholder="paste the token" autocomplete="off" style="flex:1">
+        <button id="save-token">Save</button>
+      </div>
+      <div class="status" id="auth-status"></div>
+    </section>
     <section>
       <h2>1 · Document</h2>
       <input type="file" id="file" accept=".txt,.md,.markdown,.html,.htm,.pdf,text/plain,text/markdown,text/html,application/pdf">
@@ -124,7 +133,9 @@
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
-const state = { docId: null, source: null, answer: "", pdf: null, sessionId: null, turns: 0 };
+const state = { docId: null, source: null, answer: "", pdf: null, sessionId: null, turns: 0,
+                token: "", authRequired: false };
+const TOKEN_KEY = "dolphinagent-token";
 const FORMAT_BY_EXT = { md: "markdown", markdown: "markdown", html: "html", htm: "html", pdf: "pdf" };
 
 function setStatus(id, msg, kind) {
@@ -132,6 +143,35 @@ function setStatus(id, msg, kind) {
   el.textContent = msg;
   el.className = "status" + (kind ? " " + kind : "");
 }
+
+// The access token lives in sessionStorage (this tab only); storage can be unavailable, so fall back to memory.
+try { state.token = sessionStorage.getItem(TOKEN_KEY) || ""; } catch (_) { state.token = ""; }
+
+function showAuth(msg, kind) {
+  state.authRequired = true;
+  $("auth-box").hidden = false;
+  if (msg) setStatus("auth-status", msg, kind);
+}
+
+// fetch() with the bearer token when one is set; a 401 opens the token box.
+async function api(path, opts = {}) {
+  const headers = { ...(opts.headers || {}) };
+  if (state.token) headers.authorization = "Bearer " + state.token;
+  const r = await fetch(path, { ...opts, headers });
+  if (r.status === 401) showAuth(state.token ? "The token was rejected." : "Enter the access token first.", "err");
+  return r;
+}
+
+$("save-token").addEventListener("click", () => {
+  state.token = $("token").value.trim();
+  try { sessionStorage.setItem(TOKEN_KEY, state.token); } catch (_) { /* memory only */ }
+  setStatus("auth-status", state.token ? "Token saved for this tab." : "Token cleared.", "ok");
+});
+
+// /health is public: it says whether the other endpoints need a token.
+fetch("health").then((r) => r.json()).then((h) => {
+  if (h.limits && h.limits.auth) showAuth(state.token ? "Using the token saved in this tab." : "");
+}).catch(() => {});
 
 async function errorText(r) {
   try {
@@ -174,7 +214,7 @@ $("upload").addEventListener("click", async () => {
   $("upload").disabled = true;
   setStatus("doc-status", "Uploading…");
   try {
-    const r = await fetch("docs", {
+    const r = await api("docs", {
       method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ ...source, chunk_size: +$("chunk_size").value, overlap: +$("overlap").value }),
     });
@@ -260,7 +300,7 @@ async function showChunk(cid, docId) {
   $("chunk-title").textContent = "Chunk " + cid;
   $("chunk").textContent = "Loading…";
   try {
-    const r = await fetch(`docs/${encodeURIComponent(docId)}/chunks/${cid}`);
+    const r = await api(`docs/${encodeURIComponent(docId)}/chunks/${cid}`);
     if (!r.ok) throw new Error(await errorText(r));
     const body = await r.json();
     const where = [body.section, body.page != null ? "p. " + body.page : null].filter(Boolean).join(", ");
@@ -321,7 +361,7 @@ function resetThread() {
 }
 
 $("new-thread").addEventListener("click", () => {
-  if (state.sessionId) fetch(`sessions/${encodeURIComponent(state.sessionId)}`, { method: "DELETE" }).catch(() => {});
+  if (state.sessionId) api(`sessions/${encodeURIComponent(state.sessionId)}`, { method: "DELETE" }).catch(() => {});
   resetThread();
   setStatus("ask-status", "Started a new conversation.");
 });
@@ -346,6 +386,7 @@ $("ask").addEventListener("click", () => {
   const params = new URLSearchParams({ doc_id: state.docId, question, max_steps: $("max_steps").value });
   if (state.sessionId) params.set("session_id", state.sessionId);
   else params.set("start_session", "true");
+  if (state.token) params.set("access_token", state.token);  // EventSource cannot send headers
   const t0 = performance.now();
   const es = new EventSource("ask/stream?" + params);
   state.source = es;
@@ -368,6 +409,7 @@ $("ask").addEventListener("click", () => {
   es.addEventListener("error", (e) => {
     // server-sent "error" events carry a detail; a bare error is a dropped connection or a 4xx
     const detail = e.data ? JSON.parse(e.data).detail
+      : state.authRequired ? "connection failed (invalid access token, unknown doc or expired conversation?)"
       : state.sessionId ? "connection failed (unknown doc or expired conversation? re-upload it or start a new conversation)"
       : "connection failed (unknown doc? re-upload it)";
     finish("Error: " + detail, "err");

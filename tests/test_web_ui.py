@@ -45,12 +45,13 @@ def test_page_is_self_contained_and_calls_existing_routes():
     assert not re.search(r"""(src|href)=["']https?://""", page)
     assert "import(" not in page
     # relative URLs, so the UI also works when the API is mounted under a path prefix
-    assert 'fetch("docs"' in page and "new EventSource(\"ask/stream?\"" in page
-    assert "fetch(`docs/${encodeURIComponent(docId)}/chunks/${cid}`)" in page
-    assert "fetch(`sessions/${encodeURIComponent(state.sessionId)}`, { method: \"DELETE\" })" in page
+    assert 'api("docs"' in page and "new EventSource(\"ask/stream?\"" in page
+    assert "api(`docs/${encodeURIComponent(docId)}/chunks/${cid}`)" in page
+    assert "api(`sessions/${encodeURIComponent(state.sessionId)}`, { method: \"DELETE\" })" in page
+    assert 'fetch("health")' in page and 'params.set("access_token", state.token)' in page
     assert 'params.set("session_id", state.sessionId)' in page and 'params.set("start_session", "true")' in page
     paths = TestClient(create_app()).get("/openapi.json").json()["paths"]
-    assert {"/docs", "/ask/stream", "/docs/{doc_id}/chunks/{chunk_id}", "/sessions/{session_id}"} <= set(paths)
+    assert {"/health", "/docs", "/ask/stream", "/docs/{doc_id}/chunks/{chunk_id}", "/sessions/{session_id}"} <= set(paths)
     # model output and document text are untrusted: never rendered as HTML
     assert "innerHTML" not in page and "insertAdjacentHTML" not in page and "document.write" not in page
 
@@ -222,4 +223,42 @@ def test_browser_pdf_upload(browser_page, tmp_path, tiny_pdf):
         page.click("#upload")
         page.wait_for_selector("#doc-status.ok")
         assert "2 chunks, 2 pages" in page.text_content("#doc-status")
+    assert errors == []
+
+
+def test_browser_with_bearer_token(browser_page):
+    from dolphinmind.server.security import Limits
+
+    page, errors = browser_page
+    with _serve(create_app(llm_factory=lambda: ScriptedLLM(REPLIES), limits=Limits(token="tok-123"))) as url:
+        page.goto(url)
+        page.wait_for_selector("#auth-box:not([hidden])")  # /health says a token is required
+        page.fill("#text", BOOK)
+        page.click("#upload")
+        page.wait_for_selector("#doc-status.err")
+        assert "bearer token" in page.text_content("#doc-status")
+        assert "Enter the access token" in page.text_content("#auth-status")
+
+        page.fill("#token", "tok-123")
+        page.click("#save-token")
+        page.click("#upload")
+        page.wait_for_selector("#doc-status.ok")
+        page.fill("#question", "What is the authentication code?")
+        page.press("#question", "Enter")
+        page.wait_for_selector("#ask-status.ok")  # stream authorised via ?access_token=
+        assert page.text_content("#answer") == "ALPHA7392BETA"
+        page.wait_for_selector("#chunk mark")  # chunk fetch carries the header
+
+        page.reload()  # token kept for this tab
+        page.wait_for_selector("#auth-box:not([hidden])")
+        assert "saved in this tab" in page.text_content("#auth-status")
+    assert errors == []
+
+
+def test_page_hides_token_box_without_auth(browser_page):
+    page, errors = browser_page
+    with _serve(create_app(llm_factory=lambda: ScriptedLLM(REPLIES))) as url:
+        page.goto(url)
+        page.wait_for_load_state("networkidle")
+        assert page.is_hidden("#auth-box")
     assert errors == []
