@@ -43,6 +43,7 @@ import binascii
 import json
 import queue
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, Iterator, List, Literal, Optional, Union
 
@@ -57,6 +58,7 @@ from ..agent.react import AgentResult, ReActAgent, Step
 from ..agent.tools import Toolbox, chunk_location
 from ..agent.tracing import Tracer, maybe_span
 from .cache import ResponseCache, response_key
+from .security import Guard, HardeningMiddleware, Limits
 from .store import DocStore, StoredDoc
 
 MAX_STEPS_LIMIT = 20
@@ -126,6 +128,8 @@ def create_app(
     tracer: Optional[Tracer] = None,
     sessions: Optional[SessionStore] = None,
     rewriter_factory: Optional[Callable[[], Rewriter]] = None,
+    limits: Optional[Limits] = None,
+    clock: Optional[Callable[[], float]] = None,
 ) -> FastAPI:
     """Build the service. Pass a ``ScriptedLLM`` factory (and a ``DocStore``) in tests.
 
@@ -133,6 +137,9 @@ def create_app(
     off by default. ``sessions`` holds conversations (a default in-memory store if omitted);
     ``rewriter_factory`` builds the follow-up rewriter for each question that has history
     (default: an :class:`LLMRewriter` over a fresh ``llm_factory()`` backend).
+    ``limits`` turns on hardening (bearer token, body size, per-client rate limit,
+    concurrency cap; see :mod:`dolphinmind.server.security`); ``clock`` drives its rate
+    limiter in tests.
     """
     app = FastAPI(title="DolphinAgent", version="0.1.0",
                   description="Tool-using research agent over long documents.")
@@ -142,6 +149,10 @@ def create_app(
     app.state.tracer = tracer
     convs = sessions if sessions is not None else SessionStore()
     app.state.sessions = convs
+    guard = Guard(limits, clock or time.monotonic) if limits is not None else None
+    app.state.guard = guard
+    if guard is not None and limits is not None and limits.active:
+        app.add_middleware(HardeningMiddleware, guard=guard)
 
     def add_doc(text: Union[str, bytes], chunk_size: int = 256, overlap: int = 64, name: Optional[str] = None,
                 fmt: str = "text") -> StoredDoc:
@@ -281,6 +292,8 @@ def create_app(
             out["cache"] = cache.stats()
         if docs.index is not None:
             out["index"] = docs.index.stats()
+        if guard is not None:
+            out["limits"] = guard.stats()
         return out
 
     @app.get("/traces")
