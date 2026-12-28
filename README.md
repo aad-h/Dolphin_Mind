@@ -257,7 +257,7 @@ and citations, shows how a follow-up was rewritten ("→ Where was Abbot Elric b
 | `GET /ask/stream` | Server-Sent Events: `start`, `rewrite` (in a conversation), one `step` per tool call as it happens, then `answer` (or `error`); `doc_id=...` or repeated `doc_ids=...`, plus optional `session_id=...` / `start_session=true` |
 | `POST /sessions`, `GET /sessions/{id}`, `DELETE /sessions/{id}` | start a conversation / its turns (question, standalone rewrite, answer, citations) / forget it |
 | `GET /traces`, `GET /traces/{id}` | recent span trees / one trace (with `--trace`) |
-| `GET /health` | liveness, cached document and conversation counts, response-cache stats |
+| `GET /health` | liveness, cached document and conversation counts, response-cache stats, limits and rejections |
 
 **Markdown, HTML and PDF uploads.** With `"format": "markdown"` or `"html"`, or a PDF sent
 as `pdf_base64`, the document is split at headings / pages (the same loaders as the CLI), the
@@ -296,6 +296,28 @@ curl -s localhost:8000/ask -H 'content-type: application/json' \
 # -> {..., "rewrite": {"standalone": "Where was <founder> born?", "rewritten": true}, "turn": 2}
 ```
 
+**Hardening and logs.** The service limits request bodies (`--max-body-mb 32`, 413 beyond
+it), answers at most `--max-concurrent 8` questions at once (503 with `Retry-After`, a stream
+counting until it ends), and can rate-limit each client with a token bucket
+(`--rate-limit 60 --rate-burst 10` requests per minute, 429 with `Retry-After`;
+`--trust-forwarded` counts by `X-Forwarded-For` behind a proxy). Set `DOLPHIN_SERVER_TOKEN`
+to require `Authorization: Bearer <token>` on every endpoint except `/` and `/health`
+(`/ask/stream` also takes `?access_token=` because `EventSource` cannot send headers); the
+token is read only from the environment, and the server warns when it binds a public address
+without one. `GET /health` reports the limits, questions in flight and rejection counts.
+`--json-logs` replaces uvicorn's text logs with one JSON object per line: a `request` record per
+request (method, path without the query string, status, duration, bytes, client) and service
+events (`answered` with tokens and cache status, `backend error`), all tagged with a
+`request_id` that is echoed as `X-Request-ID` (a sane incoming one is kept). In code:
+`create_app(limits=Limits.from_env(max_concurrent=4), access_log=True)`.
+
+```bash
+DOLPHIN_SERVER_TOKEN=$(openssl rand -hex 16) python -m dolphinmind.server --host 0.0.0.0 \
+    --rate-limit 60 --json-logs
+curl -s localhost:8000/ask -H "Authorization: Bearer $DOLPHIN_SERVER_TOKEN" -H 'content-type: application/json' \
+     -d '{"doc_id": "2cde0372ff5c1625", "question": "Who killed the count?"}'
+```
+
 **Response cache.** Answers are cached in memory (LRU, `--cache-size 256` by default,
 `--cache-size 0` to disable, `--cache-ttl SECONDS` to expire them). The key is the
 content-addressed `doc_id`, the question (case- and whitespace-insensitive) and
@@ -332,6 +354,8 @@ Keys are passed from the environment at run time and never baked into the image.
 ```bash
 docker build -t dolphinagent .
 docker run -p 8000:8000 -e DOLPHIN_API_KEY -e DOLPHIN_MODEL=gpt-4o-mini dolphinagent
+# require a bearer token and log JSON lines:
+docker run -p 8000:8000 -e DOLPHIN_API_KEY -e DOLPHIN_SERVER_TOKEN dolphinagent --trace --json-logs
 # options after the image name replace the default --trace, e.g. answer caching off + OTLP export:
 docker run -p 8000:8000 -e DOLPHIN_API_KEY -e OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318 \
            dolphinagent --otel --cache-size 0
@@ -576,7 +600,7 @@ dolphinmind/
                    # parallel planner/worker/verifier multi-agent, token/cost budgets,
                    # tracing (in-memory spans + OpenTelemetry export), follow-up rewriting
                    # and conversation sessions, CLI
-  server/          # FastAPI service: document + response caches, /ask, SSE /ask/stream, sessions, /traces
+  server/          # FastAPI service: document + response caches, /ask, SSE /ask/stream, sessions, /traces, auth/limits, JSON logs
   eval/            # benchmark JSONL schema, synthetic question generator, metrics + bootstrap CIs,
                    # paired significance tests, error analysis, charts, system comparison runner, ablation grid
 run_benchmark.py   # reproduces the results table

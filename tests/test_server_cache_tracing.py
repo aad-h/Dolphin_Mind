@@ -168,7 +168,7 @@ def test_server_cli_flags(monkeypatch):
     from dolphinmind.server import __main__ as srv
 
     seen = {}
-    monkeypatch.setattr(uvicorn, "run", lambda app, host, port: seen.update(app=app, port=port))
+    monkeypatch.setattr(uvicorn, "run", lambda app, host, port, **kw: seen.update(app=app, port=port))
     srv.main(["--port", "9", "--cache-size", "5", "--cache-ttl", "30", "--trace"])
     app = seen["app"]
     assert seen["port"] == 9 and app.state.cache.max_entries == 5 and app.state.cache.ttl == 30
@@ -185,7 +185,7 @@ def test_server_cli_session_flags(monkeypatch):
     from dolphinmind.server import __main__ as srv
 
     seen = {}
-    monkeypatch.setattr(uvicorn, "run", lambda app, host, port: seen.update(app=app))
+    monkeypatch.setattr(uvicorn, "run", lambda app, host, port, **kw: seen.update(app=app))
     srv.main(["--max-sessions", "7", "--session-ttl", "60"])
     sessions = seen["app"].state.sessions
     assert sessions.max_sessions == 7 and sessions.ttl == 60

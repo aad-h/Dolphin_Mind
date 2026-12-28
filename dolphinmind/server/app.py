@@ -40,7 +40,9 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextvars
 import json
+import logging
 import queue
 import threading
 import time
@@ -58,12 +60,14 @@ from ..agent.react import AgentResult, ReActAgent, Step
 from ..agent.tools import Toolbox, chunk_location
 from ..agent.tracing import Tracer, maybe_span
 from .cache import ResponseCache, response_key
+from .logs import AccessLogMiddleware
 from .security import Guard, HardeningMiddleware, Limits
 from .store import DocStore, StoredDoc
 
 MAX_STEPS_LIMIT = 20
 MAX_CORPUS_DOCS = 32
 STATIC_DIR = Path(__file__).parent / "static"
+log = logging.getLogger("dolphinmind.server")
 
 
 class DocIn(BaseModel):
@@ -130,6 +134,7 @@ def create_app(
     rewriter_factory: Optional[Callable[[], Rewriter]] = None,
     limits: Optional[Limits] = None,
     clock: Optional[Callable[[], float]] = None,
+    access_log: bool = False,
 ) -> FastAPI:
     """Build the service. Pass a ``ScriptedLLM`` factory (and a ``DocStore``) in tests.
 
@@ -139,7 +144,8 @@ def create_app(
     (default: an :class:`LLMRewriter` over a fresh ``llm_factory()`` backend).
     ``limits`` turns on hardening (bearer token, body size, per-client rate limit,
     concurrency cap; see :mod:`dolphinmind.server.security`); ``clock`` drives its rate
-    limiter in tests.
+    limiter in tests. ``access_log`` adds request ids (``X-Request-ID``) and one
+    ``dolphinmind.access`` log record per request (see :mod:`dolphinmind.server.logs`).
     """
     app = FastAPI(title="DolphinAgent", version="0.1.0",
                   description="Tool-using research agent over long documents.")
@@ -153,6 +159,8 @@ def create_app(
     app.state.guard = guard
     if guard is not None and limits is not None and limits.active:
         app.add_middleware(HardeningMiddleware, guard=guard)
+    if access_log:  # added last = outermost, so rejected requests are logged too
+        app.add_middleware(AccessLogMiddleware)
 
     def add_doc(text: Union[str, bytes], chunk_size: int = 256, overlap: int = 64, name: Optional[str] = None,
                 fmt: str = "text") -> StoredDoc:
@@ -255,6 +263,9 @@ def create_app(
             if span is not None:
                 span.set(cached=out["cached"], answer=out["answer"], stopped=out["stopped"])
                 out["trace_id"] = span.trace_id
+        log.info("answered", extra={"fields": {
+            "doc_id": stored.doc_id, "cached": out["cached"], "stopped": out["stopped"],
+            "tool_calls": out.get("tool_calls"), "total_tokens": (out.get("usage") or {}).get("total_tokens")}})
         return out
 
     def _run_fresh(stored: StoredDoc, question: str, max_steps: int,
@@ -369,6 +380,7 @@ def create_app(
         try:
             return converse(stored, body.question, body.max_steps, session_id)
         except (LLMError, RuntimeError) as e:
+            log.warning("backend error", extra={"fields": {"doc_id": stored.doc_id, "error": str(e)}})
             raise HTTPException(502, f"model backend error: {e}") from e
 
     @app.get("/ask/stream")
@@ -401,8 +413,10 @@ def create_app(
             try:
                 events.put(_sse("answer", converse(stored, question, max_steps, session_id, on_step, on_rewrite)))
             except (LLMError, RuntimeError) as e:
+                log.warning("backend error", extra={"fields": {"doc_id": doc_id, "error": str(e)}})
                 events.put(_sse("error", {"detail": f"model backend error: {e}"}))
             except Exception as e:  # noqa: BLE001 - report instead of hanging the stream
+                log.exception("stream failed", extra={"fields": {"doc_id": doc_id}})
                 events.put(_sse("error", {"detail": f"{type(e).__name__}: {e}"}))
             finally:
                 events.put(None)
@@ -412,7 +426,8 @@ def create_app(
             if session_id is not None:
                 start["session_id"] = session_id
             yield _sse("start", start)
-            threading.Thread(target=worker, daemon=True).start()
+            ctx = contextvars.copy_context()  # keep the request id in the worker's log records
+            threading.Thread(target=ctx.run, args=(worker,), daemon=True).start()
             while (item := events.get()) is not None:
                 yield item
 

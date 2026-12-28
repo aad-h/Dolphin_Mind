@@ -91,6 +91,6 @@ wiring, docs/tests for a real gap); no filler commits.
 - [x] 20. Document loaders for Markdown, HTML and PDF (optional dependency) with section titles and page numbers kept for citations
 - [x] 21. Persistent indexes: save/load chunks and embeddings on disk, content-addressed, reused by the CLI and the HTTP service
 - [x] 22. Conversation support: follow-up questions rewritten into standalone ones using session history; `/ask` session ids and web UI thread view
-- [ ] 23. Service hardening: request size limits, per-client rate limiting, concurrency cap, optional bearer token from an environment variable, structured JSON logs
+- [x] 23. Service hardening: request size limits, per-client rate limiting, concurrency cap, optional bearer token from an environment variable, structured JSON logs
 - [ ] 24. Packaging: `pyproject.toml` with extras (`gpu`, `server`, `eval`, `dev`), console scripts, ruff + mypy in CI
 - [ ] 25. `REPORT.md` template generated from eval and ablation outputs (tables, charts, limitations), clearly marked where real-model runs are still needed
