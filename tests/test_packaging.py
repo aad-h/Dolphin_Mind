@@ -165,6 +165,15 @@ def test_wheel_ships_the_web_ui_and_entry_points(tmp_path):
 
 # --- lint and type checks ----------------------------------------------------------------------------
 
+def test_ci_runs_ruff_and_mypy_with_the_pyproject_settings():
+    tools = _pyproject()["tool"]
+    assert tools["ruff"]["line-length"] == 120 and {"E", "F", "B"} <= set(tools["ruff"]["lint"]["select"])
+    assert tools["mypy"]["files"] == ["dolphinmind"]
+    workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text()
+    assert "ruff check ." in workflow and "\n      - run: mypy\n" in workflow
+    assert "pip install --no-deps ." in workflow and "dolphin-agent --help" in workflow
+
+
 def test_ruff_is_clean():
     """Same check as the CI lint job, run locally when ruff is installed."""
     import pytest

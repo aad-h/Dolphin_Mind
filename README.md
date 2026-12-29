@@ -655,12 +655,15 @@ notebooks/
 ## Development
 
 ```bash
-pip install -r requirements-dev.txt
+pip install -r requirements-dev.txt   # or: pip install -e ".[dev]"
 pytest
+ruff check .                          # pyflakes, pycodestyle, bugbear; settings in pyproject.toml
+mypy                                  # type-checks dolphinmind/
 ```
 
 The tests need no GPU, API key or model download; GitHub Actions runs them on Python 3.10
-and 3.13 for every push to `main` and every pull request (`.github/workflows/tests.yml`).
+and 3.13 for every push to `main` and every pull request, plus a lint job (ruff, mypy, and a
+`pip install .` that checks the console scripts start) (`.github/workflows/tests.yml`).
 
 > **Note on token counts:** the table above comes from `05_benchmark.ipynb`, which logged a fixed 3,500 / 4,000 tokens for DolphinMind / Truncated rather than measuring them. `run_benchmark.py` records the actual prompt length per query.
 

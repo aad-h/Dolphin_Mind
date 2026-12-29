@@ -31,3 +31,20 @@ jobs:
       # matplotlib (optional at runtime) so the chart tests draw real images; pypdf comes with the server deps
       - run: pip install -r requirements-server.txt "faiss-cpu>=1.7.4" "matplotlib>=3.7.0" "pytest>=7.0.0"
       - run: python -m pytest -q -rs tests
+
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements-server.txt
+      # settings live in pyproject.toml ([tool.ruff], [tool.mypy]); the server deps give mypy real types
+      - run: pip install -r requirements-server.txt "ruff>=0.4.0" "mypy>=1.8.0"
+      - run: ruff check .
+      - run: mypy
+      # the package builds and its console scripts install
+      - run: pip install --no-deps . && dolphin-agent --help > /dev/null && dolphin-serve --help > /dev/null
