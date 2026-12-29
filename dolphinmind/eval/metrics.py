@@ -300,7 +300,7 @@ class Estimate:
 
 
 def bootstrap_ci(
-    values: Iterable[float],
+    values: Iterable[Optional[float]],
     *,
     n_boot: int = 2000,
     confidence: float = 0.95,

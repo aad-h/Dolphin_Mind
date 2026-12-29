@@ -29,9 +29,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, TextIO
 
+from ..scripts import prog
 from .dataset import QUESTION_TYPES
 from .metrics import Estimate, bootstrap_ci
-from ..scripts import prog
 
 ACCURACY_METRICS = ("fuzzy", "exact", "f1", "evidence_recall")
 FORMATS = ("png", "svg", "pdf")

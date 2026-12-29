@@ -43,7 +43,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, TextIO, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, TextIO, Tuple, Union, cast
 
 from ..agent.budget import estimate_tokens, metered_chat, reports_usage  # noqa: F401 - estimate_tokens re-exported
 from ..agent.llm import LLM, LLMError, Message
@@ -51,15 +51,14 @@ from ..agent.multi import MultiAgent, MultiAgentResult
 from ..agent.react import AgentResult, ReActAgent
 from ..agent.tools import Document, Toolbox
 from ..rerank import CrossEncoderReranker, LLMReranker, Reranker, rerank
-from ..retrieval import (BM25Retriever, HashingEmbedder, HybridRetriever, Retriever, SemanticRetriever,
-                         fixed_chunks)
+from ..retrieval import BM25Retriever, HashingEmbedder, HybridRetriever, Retriever, SemanticRetriever, fixed_chunks
+from ..scripts import prog
 from .charts import FORMATS, charts_for_run
 from .dataset import DIFFICULTIES, QUESTION_TYPES, UNANSWERABLE, EvalItem, check_evidence, load_jsonl
 from .errors import AGENT_SYSTEMS as _AGENTS
 from .errors import CORRECTNESS, error_breakdown, format_errors
 from .metrics import METRICS, QuestionScore, score_question, summarize
 from .significance import compare_systems, format_significance
-from ..scripts import prog
 
 SYSTEMS = ("truncation", "rag", "dolphinmind", "bm25", "hybrid", "react", "multi")
 # opt-in: the retrieval variants, and "multi", which costs several LLM calls per question
@@ -368,8 +367,12 @@ def run_eval(
     metered = MeteredLLM(llm)
     if not set(systems) - {"truncation"}:
         reranker = None  # nothing retrieves
+    resolved: Optional[Reranker]
     if reranker is not None and (isinstance(reranker, type) or not hasattr(reranker, "score")):
-        reranker = reranker(metered)  # a factory (e.g. the LLMReranker class) over the metered backend
+        # a factory (e.g. the LLMReranker class) over the metered backend
+        resolved = cast(Callable[[LLM], Reranker], reranker)(metered)
+    else:
+        resolved = cast(Optional[Reranker], reranker)
     indexes: Dict[str, DocIndex] = {}
     rows: List[EvalRow] = []
     errors, total = 0, len(items) * len(systems)
@@ -378,7 +381,7 @@ def run_eval(
         if idx is None:
             store = None if index_store is None else \
                 index_store.setdefault((item.doc_id, cfg.chunk_size, cfg.overlap), {})
-            idx = indexes[item.doc_id] = DocIndex(docs[item.doc_id], cfg, embedder, reranker, store)
+            idx = indexes[item.doc_id] = DocIndex(docs[item.doc_id], cfg, embedder, resolved, store)
         for system in systems:
             (p0, c0), t0 = metered.snapshot(), time.perf_counter()
             error = ""
@@ -403,9 +406,9 @@ def run_eval(
             rows.append(EvalRow(score, item.doc_id, error))
             if progress:
                 progress(len(rows), total, rows[-1])
-    name = getattr(reranker, "name", "rerank") if reranker is not None else ""
+    name = getattr(resolved, "name", "rerank") if resolved is not None else ""
     return EvalRun(rows, tokens_estimated=metered.estimated, rerank=name,
-                   rerank_depth=cfg.rerank_depth if reranker is not None else 0,
+                   rerank_depth=cfg.rerank_depth if resolved is not None else 0,
                    search_retriever=(cfg.search_retriever or "") if _AGENTS.intersection(systems) else "")
 
 
@@ -442,8 +445,8 @@ def paired_values(run: EvalRun, metric: str) -> Dict[str, Dict[Tuple[str, str], 
 def format_comparison(run: EvalRun, *, n_boot: int = 2000, seed: Optional[int] = 0, sig_metric: str = "fuzzy",
                       baseline: Optional[str] = None) -> str:
     """Markdown: overall metrics per system, fuzzy accuracy per question type and per difficulty level (when the
-    dataset records one; 95% bootstrap CIs), wrong
-    answers by cause, then paired significance tests on ``sig_metric`` between systems (all pairs, or each vs ``baseline``)."""
+    dataset records one; 95% bootstrap CIs), wrong answers by cause, then paired significance tests on
+    ``sig_metric`` between systems (all pairs, or each vs ``baseline``)."""
     metrics = ["exact", "fuzzy", "evidence_recall", "tool_calls", "total_tokens", "latency_s"]
     if any(s.cost_usd is not None for s in run.scores()):
         metrics.append("cost_usd")
@@ -519,7 +522,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog=prog("run_agent_eval.py"),
         description="Compare truncation, plain RAG, DolphinMind retrieval and the ReAct agent (opt-in: BM25 and "
-                    "hybrid retrieval, the multi-agent) on a JSONL benchmark. Writes a per-question CSV and a markdown summary with bootstrap CIs.",
+                    "hybrid retrieval, the multi-agent) on a JSONL benchmark. Writes a per-question CSV and a "
+                    "markdown summary with bootstrap CIs.",
     )
     p.add_argument("datasets", nargs="+", help="JSONL datasets; each item's document is <dir>/<doc_id>.txt")
     p.add_argument("--doc", help="use this text file for every item instead of <dir>/<doc_id>.txt")
@@ -631,7 +635,7 @@ def main(argv: Optional[List[str]] = None, *, llm: Optional[LLM] = None, embedde
     parser = build_parser()
     args = parser.parse_args(argv)
     systems = [s.strip() for s in args.systems.split(",") if s.strip()]
-    if not systems or (bad := [s for s in systems if s not in SYSTEMS]):
+    if not systems or any(s not in SYSTEMS for s in systems):
         parser.error(f"--systems must be a subset of {','.join(SYSTEMS)}")
     if args.baseline and args.baseline not in systems:
         parser.error(f"--baseline {args.baseline} is not one of --systems ({','.join(systems)})")
@@ -645,8 +649,8 @@ def main(argv: Optional[List[str]] = None, *, llm: Optional[LLM] = None, embedde
         return 2
     if args.types:
         wanted = {t.strip() for t in args.types.split(",")}
-        if bad := wanted - set(QUESTION_TYPES):
-            parser.error(f"unknown type(s): {', '.join(sorted(bad))}")
+        if unknown := wanted - set(QUESTION_TYPES):
+            parser.error(f"unknown type(s): {', '.join(sorted(unknown))}")
         items = [it for it in items if it.type in wanted]
     if args.limit is not None:
         items = items[: max(args.limit, 0)]

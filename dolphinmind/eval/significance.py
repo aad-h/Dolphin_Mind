@@ -30,18 +30,18 @@ import math
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Hashable, List, Mapping, Optional, Sequence, TextIO, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, TextIO, Tuple
 
 import numpy as np
 
-from .metrics import METRICS
 from ..scripts import prog
+from .metrics import METRICS
 
 BINARY_METRICS = frozenset({"exact", "fuzzy"})
 LOWER_IS_BETTER = frozenset({"tool_calls", "total_tokens", "latency_s", "cost_usd"})
 _PCT = frozenset({"exact", "fuzzy", "f1", "evidence_recall", "citation_precision"})
 
-Values = Mapping[Hashable, Optional[float]]  # question key -> metric value
+Values = Mapping[Any, Optional[float]]  # question key (any hashable) -> metric value
 
 
 def mcnemar_exact(a_only: int, b_only: int) -> float:

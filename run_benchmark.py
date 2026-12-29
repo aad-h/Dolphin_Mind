@@ -89,7 +89,8 @@ def main() -> None:
     df.to_csv(args.out, index=False)
 
     summary = (df.groupby(["method", "window"])
-                 .agg(accuracy=("correct", "mean"), tokens=("tokens", "mean"), time_s=("time", "mean"), n=("correct", "size"))
+                 .agg(accuracy=("correct", "mean"), tokens=("tokens", "mean"), time_s=("time", "mean"),
+                      n=("correct", "size"))
                  .sort_values("accuracy", ascending=False))
     print("\n", summary.round(3).to_string(), sep="")
 

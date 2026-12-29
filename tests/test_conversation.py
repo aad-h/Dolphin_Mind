@@ -126,7 +126,8 @@ def test_session_store_lifecycle():
     for i in range(5):
         assert store.append(a.session_id, Turn(f"q{i}", f"q{i}", f"a{i}")) == i + 1
     assert [t.question for t in store.history(a.session_id)] == ["q2", "q3", "q4"]
-    assert a.to_dict()["n_turns"] == 5 and a.to_dict()["turns"][0] == {"question": "q2", "standalone": "q2", "answer": "a2",
+    assert a.to_dict()["n_turns"] == 5
+    assert a.to_dict()["turns"][0] == {"question": "q2", "standalone": "q2", "answer": "a2",
                                        "citations": [], "doc_id": None}
     # idle sessions expire; appending refreshes the clock
     clock.t = 9

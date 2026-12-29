@@ -37,13 +37,13 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set,
 from ..agent.budget import reports_usage
 from ..agent.llm import LLM, LLMError
 from ..rerank import CrossEncoderReranker, LLMReranker
+from ..scripts import prog
 from .charts import FORMATS, charts_for_run
 from .dataset import QUESTION_TYPES, EvalItem, check_evidence
 from .metrics import METRICS, bootstrap_ci
 from .runner import (CSV_FIELDS, RERANKERS, SEARCH_RETRIEVERS, EvalConfig, EvalRow, RerankerSpec, _build_embedder,
                      _build_llm, _parse_prices, load_datasets, run_eval)
 from .significance import LOWER_IS_BETTER, compare_systems, format_significance, values_by_system
-from ..scripts import prog
 
 ABLATION_SYSTEMS = ("truncation", "rag", "retrieve", "react", "multi")
 DEFAULT_ABLATION_SYSTEMS = ("retrieve", "react")
@@ -433,7 +433,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--n-boot", type=int, default=2000, help="bootstrap resamples (default: 2000)")
     p.add_argument("--seed", type=int, default=0, help="bootstrap seed (default: 0)")
     p.add_argument("--out", default="results/ablation.csv",
-                   help="CSV path, resumed if it exists; the table goes next to it as .md (default: results/ablation.csv)")
+                   help="CSV path, resumed if it exists; the table goes next to it as .md "
+                        "(default: results/ablation.csv)")
     p.add_argument("--charts", nargs="?", const="", metavar="DIR",
                    help="also write accuracy-vs-tokens and accuracy-by-type charts, one point / bar per cell (data "
                         "CSVs; images need matplotlib) to DIR (default: charts/ next to --out)")

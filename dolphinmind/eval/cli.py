@@ -13,9 +13,9 @@ from pathlib import Path
 from typing import List, Optional, TextIO
 
 from ..evaluation import make_haystack
+from ..scripts import prog
 from .dataset import DEFAULT_TYPES, QUESTION_TYPES, check_evidence, save_jsonl
 from .generator import DIFFICULTIES, MAX_CONFUSERS, generate
-from ..scripts import prog
 
 
 def build_parser() -> argparse.ArgumentParser:

@@ -36,9 +36,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, TextIO, Tuple
 
+from ..scripts import prog
 from .dataset import QUESTION_TYPES
 from .metrics import is_abstention
-from ..scripts import prog
 
 CATEGORIES = ("backend_error", "format_error", "hallucinated_citation", "false_answer", "retrieval_miss",
               "wrong_abstention", "wrong_answer", "unclassified")

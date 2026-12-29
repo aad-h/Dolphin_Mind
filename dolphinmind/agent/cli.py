@@ -27,11 +27,11 @@ from typing import Any, List, Optional, TextIO, Union
 from ..index_store import IndexStore, content_key
 from ..loaders import FORMATS, Section, describe_location, format_for, load_document, parse_document
 from ..retrieval import SemanticRetriever, default_retriever
+from ..scripts import prog
 from .llm import HFChatLLM, LLMError, OpenAICompatLLM, ScriptedLLM
 from .react import AgentResult, ReActAgent, Step
 from .tools import AnyDoc, Corpus, Document, Toolbox, chunk_location, chunk_source
 from .tracing import Tracer, format_trace
-from ..scripts import prog
 
 BACKENDS = ("scripted", "openai", "hf")
 
@@ -177,7 +177,7 @@ def format_result(result: AgentResult, doc: AnyDoc, trace: bool = False, usage: 
     else:
         lines.append("Citations: none")
     summary = f"Stopped: {result.stopped} | tool calls: {result.tool_calls}"
-    if usage is not None and getattr(usage, "calls", 0):
+    if usage is not None and getattr(usage, "calls", 0) > 0:
         summary += f" | tokens: {usage.total_tokens} ({usage.prompt_tokens} in / {usage.completion_tokens} out)"
     lines.append(summary)
     return "\n".join(lines)
@@ -197,7 +197,7 @@ def result_to_dict(result: AgentResult, doc: AnyDoc, usage: Any = None) -> dict:
         "tool_calls": result.tool_calls,
         "steps": [step_to_dict(s) for s in result.steps],
     }
-    if usage is not None and getattr(usage, "calls", 0):
+    if usage is not None and getattr(usage, "calls", 0) > 0:
         out["usage"] = {"calls": usage.calls, "prompt_tokens": usage.prompt_tokens,
                         "completion_tokens": usage.completion_tokens, "total_tokens": usage.total_tokens}
     return out

@@ -161,3 +161,16 @@ def test_wheel_ships_the_web_ui_and_entry_points(tmp_path):
     text = zipfile.ZipFile(wheel).read(entry_points).decode()
     assert "dolphin-agent = dolphinmind.agent.cli:main" in text
     assert "dolphin-serve = dolphinmind.server.__main__:main" in text
+
+
+# --- lint and type checks ----------------------------------------------------------------------------
+
+def test_ruff_is_clean():
+    """Same check as the CI lint job, run locally when ruff is installed."""
+    import pytest
+
+    ruff = shutil.which("ruff")
+    if ruff is None:
+        pytest.skip("ruff not installed")
+    out = subprocess.run([ruff, "check", "--no-cache", "."], cwd=ROOT, capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stdout + out.stderr

@@ -84,3 +84,23 @@ include = ["dolphinmind*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+extend-exclude = ["notebooks"]
+
+[tool.ruff.lint]
+# pyflakes, pycodestyle, bugbear (isort and pyupgrade rewrites would churn every module for no behaviour change)
+select = ["E", "F", "W", "B"]
+ignore = ["B905"]  # zip() without strict=: the lengths are equal by construction throughout
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Query", "fastapi.Depends"]
+
+[tool.mypy]
+files = ["dolphinmind"]
+ignore_missing_imports = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+no_implicit_optional = true

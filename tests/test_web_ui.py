@@ -51,7 +51,8 @@ def test_page_is_self_contained_and_calls_existing_routes():
     assert 'fetch("health")' in page and 'params.set("access_token", state.token)' in page
     assert 'params.set("session_id", state.sessionId)' in page and 'params.set("start_session", "true")' in page
     paths = TestClient(create_app()).get("/openapi.json").json()["paths"]
-    assert {"/health", "/docs", "/ask/stream", "/docs/{doc_id}/chunks/{chunk_id}", "/sessions/{session_id}"} <= set(paths)
+    expected = {"/health", "/docs", "/ask/stream", "/docs/{doc_id}/chunks/{chunk_id}", "/sessions/{session_id}"}
+    assert expected <= set(paths)
     # model output and document text are untrusted: never rendered as HTML
     assert "innerHTML" not in page and "insertAdjacentHTML" not in page and "document.write" not in page
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 import re
+from typing import List
 
 import numpy as np
 
@@ -58,7 +59,7 @@ def set_seed(seed: int = 42) -> None:
 
 
 def make_haystack(n_words: int) -> str:
-    words = []
+    words: List[str] = []
     base = BASE_TEXT.split()
     while len(words) < n_words:
         words.extend(base)

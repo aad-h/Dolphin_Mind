@@ -1,4 +1,8 @@
-"""Evaluation harness for DolphinAgent: dataset schema, synthetic generator, metrics, system comparison, significance tests, error analysis, ablations, charts."""
+"""Evaluation harness for DolphinAgent.
+
+Dataset schema, synthetic generator, metrics, system comparison, significance tests, error analysis,
+ablations, charts.
+"""
 
 from .ablation import AblationGrid, format_ablation, run_ablation
 from .charts import TradeoffPoint, accuracy_by_type, accuracy_vs_tokens, pareto_front, write_charts

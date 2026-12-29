@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import zlib
 from collections import Counter
-from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -155,7 +155,7 @@ class SemanticRetriever(Retriever):
         if cache is not None and self.cache_id is None:
             raise ValueError("a cached SemanticRetriever needs cache_id (or an embedder with a cache_id attribute)")
         self.chunks: List[str] = []
-        self.index = None
+        self.index: Any = None  # faiss.IndexFlatIP once built
 
     def build(self, chunks: List[str]) -> "SemanticRetriever":
         import faiss
@@ -163,6 +163,7 @@ class SemanticRetriever(Retriever):
         if not chunks:
             raise ValueError("no chunks to index")
         if self.cache is not None:
+            assert self.cache_id is not None  # checked in __init__
             emb = self.cache.encode(self.embedder, self.cache_id, chunks, show_progress_bar=False, batch_size=32)
         else:
             emb = np.asarray(self.embedder.encode(chunks, show_progress_bar=False, batch_size=32), dtype="float32")
@@ -223,9 +224,9 @@ class BM25Retriever(Retriever):
 
         self._postings = {}
         for term, (id_list, tf_list) in raw.items():
-            ids, tf = np.array(id_list), np.array(tf_list, dtype="float64")
-            idf = np.log1p((len(chunks) - len(ids) + 0.5) / (len(ids) + 0.5))  # always positive
-            self._postings[term] = ids, idf * tf * (self.k1 + 1) / (tf + norm[ids])
+            id_arr, tf_arr = np.array(id_list), np.array(tf_list, dtype="float64")
+            idf = np.log1p((len(chunks) - len(id_arr) + 0.5) / (len(id_arr) + 0.5))  # always positive
+            self._postings[term] = id_arr, idf * tf_arr * (self.k1 + 1) / (tf_arr + norm[id_arr])
         self.chunks = chunks
         return self
 

@@ -43,7 +43,8 @@ _VOWELS = ["a", "e", "i", "o", "u", "ae", "ei", "ou"]
 _CODAS = ["", "n", "r", "l", "s", "th", "m", "nd", "rk", "x"]
 _PLACE_SUFFIXES = ["holm", "gate", "ford", "mere", "wick", "dale", "stead", "moor"]
 
-_ROLES = ["lighthouse keeper", "harbour master", "chief archivist", "head brewer", "bridge warden", "royal cartographer"]
+_ROLES = ["lighthouse keeper", "harbour master", "chief archivist", "head brewer", "bridge warden",
+          "royal cartographer"]
 _ANIMALS = ["raven", "mule", "tortoise", "falcon", "goat", "ferret"]
 _GOODS = [("sacks of flour", "mill"), ("barrels of cider", "press"), ("bolts of cloth", "loom house"),
           ("crates of salt", "salt works")]
@@ -203,6 +204,7 @@ def _numeric(rng: random.Random, n: _Names, max_hops: int = 2) -> _Plan:
         b = rng.randint(20, 900)
     facts = [f"In {s1}, the {works} of {place} produced {a} {goods}.",
              f"In {s2}, the {works} of {place} produced {b} {goods}."]
+    meta: Dict[str, object]
     if rng.random() < 0.5:
         q = f"How many {goods} did the {works} of {place} produce in {s1} and {s2} combined?"
         answer, meta = a + b, {"op": "sum", "operands": [a, b]}
@@ -366,9 +368,10 @@ def generate(
     pos = 0
     for i, p in enumerate(plans):
         k = len(p.evidence) + len(p.distractors)
+        n_confusers = confusers if p.confuse is not None else 0
         meta = dict(p.metadata, depths=[round(d, 4) for d in depths[pos: pos + k]], hops=p.hops,
-                    confusers=confusers if p.confuse is not None else 0)
-        meta["difficulty"] = difficulty_level(p.type, p.hops, int(meta["confusers"]))
+                    confusers=n_confusers)
+        meta["difficulty"] = difficulty_level(p.type, p.hops, n_confusers)
         if p.distractors:
             meta["distractors"] = list(p.distractors)
         pos += k

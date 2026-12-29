@@ -95,8 +95,9 @@ class IndexStore:
         with self._connect() as db:
             for start in range(0, len(unique), _BATCH):
                 part = unique[start : start + _BATCH]
+                marks = ",".join("?" * len(part))
                 rows = db.execute(
-                    f"SELECT chunk, dim, vec FROM embeddings WHERE model = ? AND chunk IN ({','.join('?' * len(part))})",
+                    f"SELECT chunk, dim, vec FROM embeddings WHERE model = ? AND chunk IN ({marks})",
                     [model, *part],
                 )
                 for h, dim, blob in rows:
