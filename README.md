@@ -50,6 +50,36 @@ python run_benchmark.py --quick        # smoke test: 2 needles, 1 depth
 python run_benchmark.py                # full benchmark -> results/needle_results.csv
 ```
 
+### Install as a package
+
+`pip install .` gives the core (BM25 / hashing retrieval, the agent, the OpenAI-compatible
+backend and the eval harness: numpy and httpx only); extras add the rest:
+
+| Extra | Adds | For |
+|-------|------|-----|
+| `server` | FastAPI, uvicorn, OpenTelemetry, pypdf | HTTP service and web UI |
+| `semantic` | faiss-cpu, sentence-transformers | `--semantic` hybrid search on CPU |
+| `gpu` | torch, transformers, accelerate, bitsandbytes (+ `semantic`) | local 4-bit models, `run_benchmark.py` |
+| `eval` | matplotlib, pypdf | charts, PDF documents |
+| `dev` | `server` + `eval`, faiss-cpu, pytest, ruff, mypy | tests, lint, type checks |
+
+```bash
+pip install ".[server]"        # or ".[server,semantic]", ".[gpu]", -e ".[dev]" ...
+```
+
+Each command is also installed as a console script (the `python -m ...` / `run_*.py` forms keep working):
+
+| Script | Same as |
+|--------|---------|
+| `dolphin-agent` | `python -m dolphinmind.agent` |
+| `dolphin-serve` | `python -m dolphinmind.server` |
+| `dolphin-dataset` | `python -m dolphinmind.eval` |
+| `dolphin-eval` | `python run_agent_eval.py` |
+| `dolphin-ablation` | `python run_ablation.py` |
+| `dolphin-errors` | `python run_error_analysis.py` |
+| `dolphin-significance` | `python run_significance.py` |
+| `dolphin-charts` | `python run_charts.py` |
+
 Use the pipeline on your own document:
 
 ```python

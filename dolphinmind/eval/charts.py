@@ -31,6 +31,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, TextIO
 
 from .dataset import QUESTION_TYPES
 from .metrics import Estimate, bootstrap_ci
+from ..scripts import prog
 
 ACCURACY_METRICS = ("fuzzy", "exact", "f1", "evidence_recall")
 FORMATS = ("png", "svg", "pdf")
@@ -287,7 +288,7 @@ def charts_for_run(rows: Sequence[Mapping[str, Any]], fields: Sequence[str], out
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog="run_charts.py",
+        prog=prog("run_charts.py"),
         description="Accuracy-vs-tokens and accuracy-by-question-type charts (plus their data as CSV) from a "
                     "saved run_agent_eval.py or run_ablation.py CSV. Plotting needs matplotlib.",
     )

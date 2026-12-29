@@ -38,6 +38,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, TextIO, Tuple
 
 from .dataset import QUESTION_TYPES
 from .metrics import is_abstention
+from ..scripts import prog
 
 CATEGORIES = ("backend_error", "format_error", "hallucinated_citation", "false_answer", "retrieval_miss",
               "wrong_abstention", "wrong_answer", "unclassified")
@@ -157,7 +158,7 @@ def format_examples(rows: Sequence[Row], k: int, *, metric: str = "fuzzy", syste
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog="run_error_analysis.py",
+        prog=prog("run_error_analysis.py"),
         description="Classify every wrong answer in a saved run_agent_eval.py or run_ablation.py CSV "
                     "and count the categories per system (or ablation cell).",
     )

@@ -59,6 +59,7 @@ from .errors import AGENT_SYSTEMS as _AGENTS
 from .errors import CORRECTNESS, error_breakdown, format_errors
 from .metrics import METRICS, QuestionScore, score_question, summarize
 from .significance import compare_systems, format_significance
+from ..scripts import prog
 
 SYSTEMS = ("truncation", "rag", "dolphinmind", "bm25", "hybrid", "react", "multi")
 # opt-in: the retrieval variants, and "multi", which costs several LLM calls per question
@@ -516,7 +517,7 @@ def format_comparison(run: EvalRun, *, n_boot: int = 2000, seed: Optional[int] =
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog="run_agent_eval.py",
+        prog=prog("run_agent_eval.py"),
         description="Compare truncation, plain RAG, DolphinMind retrieval and the ReAct agent (opt-in: BM25 and "
                     "hybrid retrieval, the multi-agent) on a JSONL benchmark. Writes a per-question CSV and a markdown summary with bootstrap CIs.",
     )

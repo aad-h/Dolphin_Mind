@@ -15,10 +15,11 @@ from typing import List, Optional, TextIO
 from ..evaluation import make_haystack
 from .dataset import DEFAULT_TYPES, QUESTION_TYPES, check_evidence, save_jsonl
 from .generator import DIFFICULTIES, MAX_CONFUSERS, generate
+from ..scripts import prog
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="python -m dolphinmind.eval",
+    p = argparse.ArgumentParser(prog=prog("python -m dolphinmind.eval"),
                                 description="Plant facts into long texts and write a JSONL QA benchmark.")
     p.add_argument("docs", nargs="*", help="UTF-8 text files to plant facts into")
     p.add_argument("--haystack", type=int, metavar="WORDS",

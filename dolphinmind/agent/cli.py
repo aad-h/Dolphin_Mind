@@ -31,13 +31,14 @@ from .llm import HFChatLLM, LLMError, OpenAICompatLLM, ScriptedLLM
 from .react import AgentResult, ReActAgent, Step
 from .tools import AnyDoc, Corpus, Document, Toolbox, chunk_location, chunk_source
 from .tracing import Tracer, format_trace
+from ..scripts import prog
 
 BACKENDS = ("scripted", "openai", "hf")
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog="python -m dolphinmind.agent",
+        prog=prog("python -m dolphinmind.agent"),
         description="Ask a question about a long document with the DolphinAgent ReAct loop.",
     )
     p.add_argument("question", help="question to answer")

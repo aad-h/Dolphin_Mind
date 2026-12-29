@@ -11,6 +11,8 @@ import argparse
 import os
 from typing import Any, List, Mapping, Optional
 
+from ..scripts import prog
+
 
 def otel_exporter() -> Any:
     """An :class:`OpenTelemetryExporter` over a configured SDK ``TracerProvider``.
@@ -76,7 +78,7 @@ def build_limits(args: argparse.Namespace, env: Optional[Mapping[str, str]] = No
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="python -m dolphinmind.server",
+    p = argparse.ArgumentParser(prog=prog("python -m dolphinmind.server"),
                                 description="Serve the DolphinAgent HTTP API (key from DOLPHIN_API_KEY).")
     p.add_argument("--host", default="127.0.0.1", help="bind address (default: 127.0.0.1)")
     p.add_argument("--port", type=int, default=8000, help="port (default: 8000)")

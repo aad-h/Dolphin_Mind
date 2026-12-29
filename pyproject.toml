@@ -1,0 +1,86 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dolphinmind"
+dynamic = ["version"]
+description = "Long-context QA for small language models: retrieval, a tool-using agent, an HTTP service and an evaluation harness"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "aad-h" }]
+requires-python = ">=3.10"
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+# Core install: BM25 / hashing retrieval, the agent, OpenAI-compatible backend, eval harness.
+dependencies = [
+    "numpy>=1.24.0",
+    "httpx>=0.25.0",
+]
+
+[project.optional-dependencies]
+# HTTP service + web UI (same packages as requirements-server.txt)
+server = [
+    "fastapi>=0.100.0",
+    "uvicorn>=0.23.0",
+    "opentelemetry-api>=1.20.0",
+    "opentelemetry-sdk>=1.20.0",
+    "pypdf>=4.0.0",
+]
+# CPU semantic / hybrid search (downloads an embedding model on first use)
+semantic = [
+    "faiss-cpu>=1.7.4",
+    "sentence-transformers>=2.2.0",
+]
+# local 4-bit models and the needle benchmark (CUDA GPU required for bitsandbytes)
+gpu = [
+    "torch>=2.0.0",
+    "transformers>=4.40.0",
+    "accelerate>=0.20.0",
+    "bitsandbytes>=0.41.0",
+    "sentence-transformers>=2.2.0",
+    "faiss-cpu>=1.7.4",
+]
+# charts from eval / ablation CSVs, PDF documents
+eval = [
+    "matplotlib>=3.7.0",
+    "pypdf>=4.0.0",
+]
+# tests, lint and type checks (no GPU stack)
+dev = [
+    "dolphinmind[server,eval]",
+    "faiss-cpu>=1.7.4",
+    "pytest>=7.0.0",
+    "ruff>=0.4.0",
+    "mypy>=1.8.0",
+]
+
+[project.scripts]
+dolphin-agent = "dolphinmind.agent.cli:main"
+dolphin-serve = "dolphinmind.server.__main__:main"
+dolphin-dataset = "dolphinmind.eval.cli:main"
+dolphin-eval = "dolphinmind.eval.runner:main"
+dolphin-ablation = "dolphinmind.eval.ablation:main"
+dolphin-errors = "dolphinmind.eval.errors:main"
+dolphin-significance = "dolphinmind.eval.significance:main"
+dolphin-charts = "dolphinmind.eval.charts:main"
+
+[project.urls]
+Homepage = "https://github.com/aad-h/Dolphin_Mind"
+
+[tool.setuptools.dynamic]
+version = { attr = "dolphinmind.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["dolphinmind*"]
+
+[tool.setuptools.package-data]
+"dolphinmind.server" = ["static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

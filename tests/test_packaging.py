@@ -1,6 +1,7 @@
 """Deployment packaging checks: Dockerfile, slim server requirements, no heavy imports (no Docker needed)."""
 
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -54,3 +55,109 @@ def test_server_imports_without_gpu_or_retrieval_stack():
     out = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=60)
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == "ok"
+
+
+# --- pyproject.toml: metadata, extras, console scripts ---------------------------------------------
+
+def _pyproject() -> dict:
+    try:
+        import tomllib  # Python 3.11+
+    except ModuleNotFoundError:  # 3.10
+        tomllib = __import__("pytest").importorskip("tomli")
+    return tomllib.loads((ROOT / "pyproject.toml").read_text())
+
+
+def _req_names(reqs) -> set:
+    return {re.split(r"[<>=!~\[ ]", r, maxsplit=1)[0].lower() for r in reqs if not r.startswith("dolphinmind")}
+
+
+def test_pyproject_version_python_and_core_dependencies():
+    import dolphinmind
+
+    project = _pyproject()["project"]
+    assert project["name"] == "dolphinmind" and project["requires-python"] == ">=3.10"
+    assert "version" in project["dynamic"] and re.fullmatch(r"\d+\.\d+\.\d+", dolphinmind.__version__)
+    # the core install is enough for BM25 retrieval, the agent and the eval harness: no GPU stack
+    assert _req_names(project["dependencies"]) == {"numpy", "httpx"}
+
+
+def test_extras_match_the_requirements_files():
+    extras = _pyproject()["project"]["optional-dependencies"]
+    assert {"gpu", "server", "eval", "dev", "semantic"} <= set(extras)
+    assert _req_names(extras["server"]) == _names(ROOT / "requirements-server.txt") - {"numpy", "httpx"}
+    heavy = {"torch", "transformers", "bitsandbytes", "accelerate"}
+    assert heavy <= _req_names(extras["gpu"]) and not heavy & _req_names(extras["server"] + extras["eval"])
+    runtime = _names(ROOT / "requirements.txt") | _names(ROOT / "requirements-dev.txt")
+    for name, reqs in extras.items():
+        if name != "dev":
+            assert _req_names(reqs) <= runtime, name  # nothing the requirements files don't already pin
+    dev = extras["dev"]
+    assert "dolphinmind[server,eval]" in dev and {"pytest", "ruff", "mypy"} <= _req_names(dev)
+
+
+def test_console_scripts_resolve_to_main_functions_and_match_scripts_module():
+    import importlib
+
+    from dolphinmind.scripts import SCRIPTS
+
+    scripts = _pyproject()["project"]["scripts"]
+    assert scripts == SCRIPTS
+    for name, target in scripts.items():
+        module, func = target.split(":")
+        assert callable(getattr(importlib.import_module(module), func)), name
+
+
+def test_every_console_script_prints_help_under_its_own_name(monkeypatch, capsys):
+    import importlib
+
+    import pytest
+
+    from dolphinmind.scripts import SCRIPTS
+
+    for name, target in SCRIPTS.items():
+        module, func = target.split(":")
+        main = getattr(importlib.import_module(module), func)
+        monkeypatch.setattr(sys, "argv", [f"/venv/bin/{name}", "--help"])
+        with pytest.raises(SystemExit) as exit_info:
+            main()
+        assert exit_info.value.code == 0, name
+        assert capsys.readouterr().out.startswith(f"usage: {name}"), name
+
+
+def test_prog_falls_back_to_the_module_form_when_not_run_as_a_script():
+    from dolphinmind.scripts import prog
+
+    assert prog("python -m dolphinmind.agent", ["dolphin-agent"]) == "dolphin-agent"
+    assert prog("python -m dolphinmind.agent", [r"C:\venv\Scripts\dolphin-agent.exe"]) == "dolphin-agent"
+    assert prog("python -m dolphinmind.agent", ["/x/__main__.py"]) == "python -m dolphinmind.agent"
+    assert prog("run_charts.py", ["pytest"]) == "run_charts.py"
+    assert prog("run_charts.py", []) == "run_charts.py"
+
+
+def test_wheel_ships_the_web_ui_and_entry_points(tmp_path):
+    """Build a wheel offline (no build isolation, no deps) and look inside it."""
+    import zipfile
+
+    import pytest
+
+    setuptools = pytest.importorskip("setuptools")
+    if int(setuptools.__version__.split(".")[0]) < 77:  # SPDX license strings; pip's isolated builds get a new one
+        pytest.skip(f"setuptools {setuptools.__version__} < 77")
+    src, dist = tmp_path / "src", tmp_path / "dist"  # build from a copy so build/ and *.egg-info stay out of the repo
+    shutil.copytree(ROOT / "dolphinmind", src / "dolphinmind", ignore=shutil.ignore_patterns("__pycache__"))
+    for name in ("pyproject.toml", "README.md", "LICENSE"):
+        shutil.copy(ROOT / name, src / name)
+    out = subprocess.run([sys.executable, "-m", "pip", "wheel", "--no-deps", "--no-build-isolation", "-q",
+                          "-w", str(dist), str(src)], capture_output=True, text=True, timeout=180)
+    if out.returncode != 0 and "No module named pip" in out.stderr:
+        pytest.skip("pip not available")
+    assert out.returncode == 0, out.stderr
+    (wheel,) = dist.glob("dolphinmind-*.whl")
+    names = zipfile.ZipFile(wheel).namelist()
+    assert "dolphinmind/server/static/index.html" in names
+    assert "dolphinmind/agent/cli.py" in names and "dolphinmind/scripts.py" in names
+    assert not [n for n in names if n.startswith(("tests/", "notebooks/")) or "__pycache__" in n]
+    entry_points = next(n for n in names if n.endswith("entry_points.txt"))
+    text = zipfile.ZipFile(wheel).read(entry_points).decode()
+    assert "dolphin-agent = dolphinmind.agent.cli:main" in text
+    assert "dolphin-serve = dolphinmind.server.__main__:main" in text

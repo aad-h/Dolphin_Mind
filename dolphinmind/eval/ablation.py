@@ -43,6 +43,7 @@ from .metrics import METRICS, bootstrap_ci
 from .runner import (CSV_FIELDS, RERANKERS, SEARCH_RETRIEVERS, EvalConfig, EvalRow, RerankerSpec, _build_embedder,
                      _build_llm, _parse_prices, load_datasets, run_eval)
 from .significance import LOWER_IS_BETTER, compare_systems, format_significance, values_by_system
+from ..scripts import prog
 
 ABLATION_SYSTEMS = ("truncation", "rag", "retrieve", "react", "multi")
 DEFAULT_ABLATION_SYSTEMS = ("retrieve", "react")
@@ -399,7 +400,7 @@ def _csv_list(text: str, cast: Callable[[str], Any] = str) -> List[Any]:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog="run_ablation.py",
+        prog=prog("run_ablation.py"),
         description="Grid over chunk size, top-k, agent step budget, retriever and reranker. Appends one CSV row "
                     "per (cell, question) and writes a markdown table with bootstrap CIs; resumable.",
     )

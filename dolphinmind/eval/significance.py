@@ -35,6 +35,7 @@ from typing import Dict, Hashable, List, Mapping, Optional, Sequence, TextIO, Tu
 import numpy as np
 
 from .metrics import METRICS
+from ..scripts import prog
 
 BINARY_METRICS = frozenset({"exact", "fuzzy"})
 LOWER_IS_BETTER = frozenset({"tool_calls", "total_tokens", "latency_s", "cost_usd"})
@@ -254,7 +255,7 @@ def values_by_system(rows: Sequence[Mapping[str, object]], metric: str, *, syste
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog="run_significance.py",
+        prog=prog("run_significance.py"),
         description="Paired significance tests from a saved run_agent_eval.py or run_ablation.py CSV: systems "
                     "(or ablation cells) compared on the same questions, Holm-corrected.",
     )
