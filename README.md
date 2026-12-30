@@ -79,6 +79,7 @@ Each command is also installed as a console script (the `python -m ...` / `run_*
 | `dolphin-errors` | `python run_error_analysis.py` |
 | `dolphin-significance` | `python run_significance.py` |
 | `dolphin-charts` | `python run_charts.py` |
+| `dolphin-report` | `python run_report.py` |
 
 Use the pipeline on your own document:
 
@@ -515,8 +516,15 @@ carries a `difficulty` column):
 ```bash
 python -m dolphinmind.eval --haystack 20000 --out data/ -n 40
 python run_agent_eval.py data/haystack20000.jsonl --model gpt-4o-mini --prices 0.15,0.60
-# -> results/agent_eval.csv (system x question) and results/agent_eval.md (summary table)
+# -> results/agent_eval.csv (system x question), results/agent_eval.md (summary table)
+#    and results/agent_eval.run.json (which backend and model produced the CSV)
 ```
+
+The `.run.json` manifest records the backend (`openai`, `hf`, or the class name of an injected
+backend such as `ScriptedLLM`), the model name, the endpoint host (never the key or full URL),
+datasets, question count and settings. `run_ablation.py` appends one record per invocation that
+added rows, since its CSV is resumed across runs. `run_report.py` reads it to tell real-model
+results from pipeline checks.
 
 Each item's document is read from `<dataset dir>/<doc_id>.txt` (what the generator
 writes) or `--doc book.txt`. Useful flags: `--systems dolphinmind,bm25,hybrid`,
@@ -617,6 +625,28 @@ With `--charts`, the runners plot `--sig-metric` when it is an accuracy (`exact`
 as its summary table. The charts show whatever the CSV holds: runs with a scripted or fake model
 only show that the pipeline works, so label them as such wherever they appear.
 
+### Report
+
+`run_report.py` turns saved results into a `REPORT.md`: a setup table (backend and model per CSV),
+then per eval or ablation CSV the overall table with 95% bootstrap CIs, accuracy by question type
+and difficulty, wrong answers by cause, paired significance (all pairs, `--baseline`, or each
+ablation cell against the best one) and the two charts, followed by limitations and a
+*Still to run* checklist.
+
+```bash
+python run_report.py results/agent_eval.csv results/ablation.csv   # -> REPORT.md + report_figures/
+python run_report.py                                                # no CSVs: the template (REPORT.md in this repo)
+```
+
+The report never presents scripted numbers as results. A CSV counts as a real-model run only
+when its `.run.json` manifest shows a real backend (`openai` / `hf`) with a model name for every
+run behind it; otherwise its section is marked **needs real-model run**, the status line says the
+report is not final, and *Still to run* lists the command that redoes it with the same datasets
+and systems (or grid). For older CSVs without a manifest, `--model NAME` states which model
+produced them; the report shows that as your claim. `--no-figures` skips the charts,
+`--metric exact` judges correctness by exact match. [`REPORT.md`](REPORT.md) in this repository
+is the template: no real-model runs have been recorded yet.
+
 ## Project structure
 
 ```
@@ -633,13 +663,16 @@ dolphinmind/
                    # and conversation sessions, CLI
   server/          # FastAPI service: document + response caches, /ask, SSE /ask/stream, sessions, /traces, auth/limits, JSON logs
   eval/            # benchmark JSONL schema, synthetic question generator, metrics + bootstrap CIs,
-                   # paired significance tests, error analysis, charts, system comparison runner, ablation grid
+                   # paired significance tests, error analysis, charts, system comparison runner, ablation grid,
+                   # run manifests and the REPORT.md generator
 run_benchmark.py   # reproduces the results table
 run_agent_eval.py  # truncation vs plain RAG vs DolphinMind vs ReAct agent -> CSV + summary
 run_ablation.py    # resumable grid over chunk size, top-k, steps, retriever, reranker -> CSV + table
 run_significance.py # paired McNemar / bootstrap tests from a saved eval or ablation CSV
 run_error_analysis.py # why wrong answers were wrong, from a saved eval or ablation CSV
 run_charts.py      # accuracy-vs-tokens and accuracy-by-type charts (matplotlib optional) from a saved CSV
+run_report.py      # REPORT.md from eval + ablation CSVs, marking sections that still need a real-model run
+REPORT.md          # the generated report template (no real-model runs recorded yet)
 Dockerfile         # CPU-only image of the HTTP service (requirements-server.txt)
 tests/             # GPU-free unit tests (pytest)
 notebooks/

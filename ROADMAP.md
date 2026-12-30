@@ -93,4 +93,17 @@ wiring, docs/tests for a real gap); no filler commits.
 - [x] 22. Conversation support: follow-up questions rewritten into standalone ones using session history; `/ask` session ids and web UI thread view
 - [x] 23. Service hardening: request size limits, per-client rate limiting, concurrency cap, optional bearer token from an environment variable, structured JSON logs
 - [x] 24. Packaging: `pyproject.toml` with extras (`gpu`, `server`, `eval`, `dev`), console scripts, ruff + mypy in CI
-- [ ] 25. `REPORT.md` template generated from eval and ablation outputs (tables, charts, limitations), clearly marked where real-model runs are still needed
+- [x] 25. `REPORT.md` template generated from eval and ablation outputs (tables, charts, limitations), clearly marked where real-model runs are still needed
+
+## Scheduled backlog, round 3 (one item per session, 2–3 commits each)
+
+Same rules as rounds 1–2. Found by reviewing the harness after round 2: what the report still
+cannot tell, where results are noisy or slow to get, and gaps between the eval and real use.
+
+- [ ] 26. Token and cost provenance: record whether token counts were estimated, plus total prompt/completion tokens and cost, in the run manifest; `run_report.py` flags estimated tokens and shows the spend per CSV
+- [ ] 27. Concurrent evaluation: `--workers N` in `run_agent_eval.py` / `run_ablation.py` (thread pool over questions, shared metered backend, row order and resumability unchanged, backend error limit still enforced)
+- [ ] 28. Repeated runs: `--repeats N` (with per-repeat seeds / temperature) and a report column for run-to-run spread, so CIs cover model variance as well as question sampling
+- [ ] 29. LLM-as-judge grading (opt-in): a judge backend scores each answer against the gold answer and evidence; `judge` column next to `fuzzy`, agreement with fuzzy match reported; scripted judge in tests
+- [ ] 30. Regression diff between two runs: `run_compare.py OLD.csv NEW.csv` listing per-question flips, paired significance of the change and a non-zero exit when accuracy drops significantly (for CI use)
+- [ ] 31. Import existing QA sets from local files (SQuAD-style JSON, simple CSV) into the eval JSONL schema with evidence spans, so the harness runs on real questions; no downloads in tests
+- [ ] 32. Durable service state: optional SQLite store for uploaded documents and conversation sessions so `dolphin-serve` survives restarts; same API, in-memory stays the default
