@@ -69,6 +69,7 @@ dolphin-ablation = "dolphinmind.eval.ablation:main"
 dolphin-errors = "dolphinmind.eval.errors:main"
 dolphin-significance = "dolphinmind.eval.significance:main"
 dolphin-charts = "dolphinmind.eval.charts:main"
+dolphin-report = "dolphinmind.eval.report:main"
 
 [project.urls]
 Homepage = "https://github.com/aad-h/Dolphin_Mind"

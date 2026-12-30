@@ -20,6 +20,7 @@ SCRIPTS: Dict[str, str] = {
     "dolphin-errors": "dolphinmind.eval.errors:main",
     "dolphin-significance": "dolphinmind.eval.significance:main",
     "dolphin-charts": "dolphinmind.eval.charts:main",
+    "dolphin-report": "dolphinmind.eval.report:main",
 }
 
 
