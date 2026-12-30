@@ -41,7 +41,7 @@ import csv
 import sys
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, TextIO, Tuple, Union, cast
 
@@ -57,6 +57,7 @@ from .charts import FORMATS, charts_for_run
 from .dataset import DIFFICULTIES, QUESTION_TYPES, UNANSWERABLE, EvalItem, check_evidence, load_jsonl
 from .errors import AGENT_SYSTEMS as _AGENTS
 from .errors import CORRECTNESS, error_breakdown, format_errors
+from .manifest import RunRecord, manifest_path, write_manifest
 from .metrics import METRICS, QuestionScore, score_question, summarize
 from .significance import compare_systems, format_significance
 
@@ -661,11 +662,13 @@ def main(argv: Optional[List[str]] = None, *, llm: Optional[LLM] = None, embedde
         print(f"warning: {len(problems)} evidence problem(s), e.g. {problems[0]}", file=stderr)
 
     owns_llm = llm is None
+    embedder_name = type(embedder).__name__ if embedder is not None else ""
     try:
         llm = llm or _build_llm(args)
         agents_need = _AGENTS.intersection(systems) and cfg.search_retriever in (None, "semantic", "hybrid")
         if embedder is None and (_NEEDS_EMBEDDER.intersection(systems) or agents_need):
             embedder = _build_embedder(args.embedder)
+            embedder_name = args.embedder
         if reranker is None and set(systems) - {"truncation"}:
             reranker = _build_reranker(args)
     except (OSError, ValueError, ImportError) as e:
@@ -689,11 +692,15 @@ def main(argv: Optional[List[str]] = None, *, llm: Optional[LLM] = None, embedde
 
     out = Path(args.out)
     write_csv(run, out)
+    settings = {"systems": systems, **asdict(cfg), "embedder": embedder_name, "rerank": run.rerank}
+    write_manifest(out, "eval", RunRecord.for_llm(llm, command=prog("run_agent_eval.py"),
+                                                  datasets=list(args.datasets), questions=len(items),
+                                                  settings=settings))
     summary = format_comparison(run, n_boot=args.n_boot, seed=args.seed, sig_metric=args.sig_metric,
                                 baseline=args.baseline)
     out.with_suffix(".md").write_text(summary + "\n", encoding="utf-8")
     print(summary, file=stdout)
-    print(f"\nwrote {out} and {out.with_suffix('.md')}", file=stderr)
+    print(f"\nwrote {out}, {out.with_suffix('.md')} and {manifest_path(out)}", file=stderr)
     if args.charts is not None:
         try:
             charts_for_run([r.to_dict() for r in run.rows], CSV_FIELDS, args.charts or out.parent / "charts",

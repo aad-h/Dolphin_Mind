@@ -40,6 +40,7 @@ from ..rerank import CrossEncoderReranker, LLMReranker
 from ..scripts import prog
 from .charts import FORMATS, charts_for_run
 from .dataset import QUESTION_TYPES, EvalItem, check_evidence
+from .manifest import RunRecord, write_manifest
 from .metrics import METRICS, bootstrap_ci
 from .runner import (CSV_FIELDS, RERANKERS, SEARCH_RETRIEVERS, EvalConfig, EvalRow, RerankerSpec, _build_embedder,
                      _build_llm, _parse_prices, load_datasets, run_eval)
@@ -486,10 +487,12 @@ def main(argv: Optional[List[str]] = None, *, llm: Optional[LLM] = None, embedde
         print(f"warning: {len(problems)} evidence problem(s), e.g. {problems[0]}", file=stderr)
 
     owns_llm = llm is None
+    embedder_name = type(embedder).__name__ if embedder is not None else ""
     try:
         llm = llm or _build_llm(args)
         if embedder is None and any(c.needs_embedder for c in cells):
             embedder = _build_embedder(args.embedder)
+            embedder_name = args.embedder
     except (OSError, ValueError, ImportError) as e:
         print(f"error: {e}", file=stderr)
         return 2
@@ -525,6 +528,14 @@ def main(argv: Optional[List[str]] = None, *, llm: Optional[LLM] = None, embedde
         if owns_llm and callable(close):
             close()
 
+    if result.ran or args.fresh:  # rows were added: record who produced them
+        settings = {"systems": list(grid.systems), "chunk_sizes": list(grid.chunk_sizes), "top_ks": list(grid.top_ks),
+                    "max_steps": list(grid.max_steps), "retrievers": list(grid.retrievers),
+                    "rerankers": list(grid.rerankers), "overlap_ratio": grid.overlap_ratio,
+                    "embedder": embedder_name, "evaluated": result.ran, "resumed": result.skipped}
+        write_manifest(out, "ablation", RunRecord.for_llm(llm, command=prog("run_ablation.py"),
+                                                          datasets=list(args.datasets), questions=len(items),
+                                                          settings=settings), append=not args.fresh)
     summary = format_ablation(result, n_boot=args.n_boot, seed=args.seed, sig_metric=args.sig_metric)
     out.with_suffix(".md").write_text(summary + "\n", encoding="utf-8")
     print(summary, file=stdout)
