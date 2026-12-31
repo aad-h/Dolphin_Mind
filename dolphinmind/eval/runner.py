@@ -57,7 +57,7 @@ from .charts import FORMATS, charts_for_run
 from .dataset import DIFFICULTIES, QUESTION_TYPES, UNANSWERABLE, EvalItem, check_evidence, load_jsonl
 from .errors import AGENT_SYSTEMS as _AGENTS
 from .errors import CORRECTNESS, error_breakdown, format_errors
-from .manifest import RunRecord, manifest_path, write_manifest
+from .manifest import RunRecord, TokenUsage, manifest_path, write_manifest
 from .metrics import METRICS, QuestionScore, score_question, summarize
 from .significance import compare_systems, format_significance
 
@@ -688,8 +688,9 @@ def main(argv: Optional[List[str]] = None, *, llm: Optional[LLM] = None, embedde
         mark = "ERR" if row.error else ("ok " if s.fuzzy else "-- ")
         print(f"[{i}/{n}] {mark} {s.system:<11} {s.id}: {s.prediction[:60]!r}", file=stderr)
 
+    meter = MeteredLLM(llm)  # whole-run totals for the manifest (run_eval meters per question)
     try:
-        run = run_eval(items, docs, llm, systems, cfg, embedder, None if args.quiet else progress, reranker)
+        run = run_eval(items, docs, meter, systems, cfg, embedder, None if args.quiet else progress, reranker)
     except LLMError as e:
         print(f"error: {e}", file=stderr)
         return 1
@@ -703,7 +704,7 @@ def main(argv: Optional[List[str]] = None, *, llm: Optional[LLM] = None, embedde
     settings = {"systems": systems, **asdict(cfg), "embedder": embedder_name, "rerank": run.rerank}
     write_manifest(out, "eval", RunRecord.for_llm(llm, command=prog("run_agent_eval.py"),
                                                   datasets=list(args.datasets), questions=len(items),
-                                                  settings=settings))
+                                                  settings=settings, usage=TokenUsage.from_meter(meter, cfg.prices)))
     summary = format_comparison(run, n_boot=args.n_boot, seed=args.seed, sig_metric=args.sig_metric,
                                 baseline=args.baseline)
     out.with_suffix(".md").write_text(summary + "\n", encoding="utf-8")

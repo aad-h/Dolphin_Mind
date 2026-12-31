@@ -9,7 +9,7 @@ import pytest
 from dolphinmind.agent import ScriptedLLM
 from dolphinmind.agent.llm import HFChatLLM, OpenAICompatLLM
 from dolphinmind.eval import generate, save_jsonl
-from dolphinmind.eval.manifest import (Manifest, RunRecord, describe_llm, manifest_path, read_manifest,
+from dolphinmind.eval.manifest import (Manifest, RunRecord, TokenUsage, describe_llm, manifest_path, read_manifest,
                                        write_manifest)
 from dolphinmind.evaluation import make_haystack
 
@@ -87,6 +87,45 @@ def test_unreadable_manifests_raise_and_appending_recovers(tmp_path):
     assert read_manifest(csv_path).runs[0].model == "m"
 
 
+def test_token_usage_from_meter_totals_and_round_trip(tmp_path):
+    from dolphinmind.eval.runner import MeteredLLM
+
+    meter = MeteredLLM(ScriptedLLM(["abcd", "abcdefgh"]))
+    assert TokenUsage.from_meter(meter) == TokenUsage()  # nothing spent, nothing estimated
+    meter.chat([{"role": "user", "content": "x" * 40}])
+    meter.chat([{"role": "user", "content": "x" * 20}])
+    u = TokenUsage.from_meter(meter, prices=(1.0, 2.0))
+    assert (u.calls, u.prompt_tokens, u.completion_tokens, u.total_tokens) == (2, 15, 3, 18)
+    assert u.estimated and u.estimated_calls == 2 and u.cost_usd == pytest.approx((15 + 6) / 1e6)
+    assert TokenUsage.from_meter(meter).cost_usd is None  # no prices, no cost
+
+    both = TokenUsage.total([u, TokenUsage(1, 10, 2, cost_usd=0.5)])
+    assert (both.calls, both.total_tokens, both.estimated, both.estimated_calls) == (3, 30, True, 2)
+    assert both.cost_usd == pytest.approx(0.5 + 21e-6)
+    assert TokenUsage.total([u, TokenUsage(1, 10, 2)]).cost_usd is None  # one part unpriced: total unknown
+
+    csv_path = tmp_path / "r.csv"
+    write_manifest(csv_path, "ablation", RunRecord("ScriptedLLM", usage=u))
+    write_manifest(csv_path, "ablation", RunRecord("openai", "m", True, usage=TokenUsage(1, 10, 2, cost_usd=0.5)),
+                   append=True)
+    m = read_manifest(csv_path)
+    assert m.runs[0].usage == u and m.usage_complete
+    assert m.usage == both and m.usage.estimated  # aggregated over the runs
+
+    data = json.loads(manifest_path(csv_path).read_text())
+    assert data["runs"][0]["usage"]["estimated"] is True and data["runs"][1]["usage"]["cost_usd"] == 0.5
+    del data["runs"][1]["usage"]  # a record written before usage was tracked
+    manifest_path(csv_path).write_text(json.dumps(data))
+    m = read_manifest(csv_path)
+    assert m.runs[1].usage is None and not m.usage_complete and m.usage == TokenUsage.total([u])
+    assert Manifest("eval", [RunRecord("x")]).usage is None
+
+    data["runs"][0]["usage"] = {"calls": "many"}
+    manifest_path(csv_path).write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="usage"):
+        read_manifest(csv_path)
+
+
 # -- runner wiring -----------------------------------------------------------------------
 
 @pytest.fixture(scope="module")
@@ -116,6 +155,25 @@ def test_eval_runner_records_a_scripted_backend(dataset, tmp_path):
     assert run.backend == "ScriptedLLM" and run.questions == 4 and run.datasets == [str(dataset)]
     assert run.settings["systems"] == ["truncation", "bm25"] and run.settings["chunk_size"] == 64
     assert run.settings["embedder"] == "" and str(manifest_path(out_csv)) in err.getvalue()
+    # truncation + bm25 answer with one call each per question; the scripted backend's tokens are estimates
+    assert run.usage.calls == 8 and run.usage.estimated and run.usage.estimated_calls == 8
+    assert run.usage.total_tokens > 0 and run.usage.cost_usd is None
+
+
+def test_eval_runner_records_reported_usage_and_cost(dataset, tmp_path):
+    from dolphinmind.eval.runner import main
+
+    def handler(request):
+        return httpx.Response(200, json={"choices": [{"message": {"content": "not found"}}],
+                                          "usage": {"prompt_tokens": 100, "completion_tokens": 5}})
+
+    llm = OpenAICompatLLM(model="m", api_key="", transport=httpx.MockTransport(handler))
+    out_csv = tmp_path / "eval.csv"
+    code = main([str(dataset), "--systems", "truncation", "--quiet", "--n-boot", "20", "--prices", "1,10",
+                 "--out", str(out_csv)], llm=llm, stdout=io.StringIO(), stderr=io.StringIO())
+    assert code == 0
+    usage = read_manifest(out_csv).runs[0].usage
+    assert usage == TokenUsage(4, 400, 20, False, 0, pytest.approx((400 * 1 + 20 * 10) / 1e6))
 
 
 def test_ablation_runner_appends_per_invocation_and_fresh_resets(dataset, tmp_path, bench):
@@ -137,5 +195,31 @@ def test_ablation_runner_appends_per_invocation_and_fresh_resets(dataset, tmp_pa
 
     assert run([], ScriptedLLM(["x"] * 4)) == 0  # retries the failed rows: another record
     assert len(read_manifest(out_csv).runs) == 3
+    m = read_manifest(out_csv)
+    assert m.runs[0].usage.calls == 2 and m.runs[1].usage.calls == 0  # the failing endpoint answered nothing
+    assert m.runs[2].usage.calls == 2 and m.usage.calls == 4 and m.usage_complete
     assert run(["--fresh"], ScriptedLLM(["x"] * 4)) == 0
     assert [r.backend for r in read_manifest(out_csv).runs] == ["ScriptedLLM"]
+
+
+def test_aborted_ablation_still_records_its_rows_and_spend(dataset, tmp_path):
+    pytest.importorskip("faiss")
+    from dolphinmind.eval.ablation import main
+
+    out_csv = tmp_path / "abl.csv"
+    # two answers, then the endpoint fails permanently and --max-errors 0 aborts the run
+    replies = [{"usage": {"prompt_tokens": 50, "completion_tokens": 2}}] * 2
+
+    def handler(request):
+        if replies:
+            return httpx.Response(200, json={"choices": [{"message": {"content": "x"}}], **replies.pop()})
+        return httpx.Response(400, text="bad request")
+
+    llm = OpenAICompatLLM(model="m", api_key="", transport=httpx.MockTransport(handler), max_retries=0)
+    code = main([str(dataset), "--systems", "truncation", "--chunk-sizes", "64", "--top-ks", "2", "--quiet",
+                 "--max-errors", "0", "--n-boot", "20", "--out", str(out_csv)], llm=llm, stdout=io.StringIO(),
+                stderr=io.StringIO())
+    assert code == 1
+    run = read_manifest(out_csv).runs[0]
+    assert run.settings["evaluated"] == 2  # the failure that tripped the limit is not a row: it is retried
+    assert run.usage == TokenUsage(2, 100, 4)

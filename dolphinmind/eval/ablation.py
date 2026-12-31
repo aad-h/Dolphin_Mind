@@ -40,10 +40,10 @@ from ..rerank import CrossEncoderReranker, LLMReranker
 from ..scripts import prog
 from .charts import FORMATS, charts_for_run
 from .dataset import QUESTION_TYPES, EvalItem, check_evidence
-from .manifest import RunRecord, write_manifest
+from .manifest import RunRecord, TokenUsage, write_manifest
 from .metrics import METRICS, bootstrap_ci
-from .runner import (CSV_FIELDS, RERANKERS, SEARCH_RETRIEVERS, EvalConfig, EvalRow, RerankerSpec, _build_embedder,
-                     _build_llm, _parse_prices, load_datasets, run_eval)
+from .runner import (CSV_FIELDS, RERANKERS, SEARCH_RETRIEVERS, EvalConfig, EvalRow, MeteredLLM, RerankerSpec,
+                     _build_embedder, _build_llm, _parse_prices, load_datasets, run_eval)
 from .significance import LOWER_IS_BETTER, compare_systems, format_significance, values_by_system
 
 ABLATION_SYSTEMS = ("truncation", "rag", "retrieve", "react", "multi")
@@ -248,7 +248,8 @@ def run_ablation(
         _write_rows(out, kept)  # start the file, upgrade its header, or drop failed rows so they are retried
     done = {_row_key(r) for r in kept}
     get_reranker = rerankers or default_rerankers()
-    result = AblationResult(cells, kept, tokens_estimated=not reports_usage(llm), n_items=len(items),
+    flag = llm.estimated if isinstance(llm, MeteredLLM) else not reports_usage(llm)  # before any call
+    result = AblationResult(cells, kept, tokens_estimated=flag, n_items=len(items),
                             item_keys={(it.doc_id, it.id) for it in items})
     store: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
     errors = 0
@@ -503,7 +504,9 @@ def main(argv: Optional[List[str]] = None, *, llm: Optional[LLM] = None, embedde
 
     def progress(cell: Cell, row: EvalRow) -> None:
         nonlocal count
-        count += 1
+        count += 1  # counted even with --quiet: an aborted run still records how many rows it added
+        if args.quiet:
+            return
         s = row.score
         mark = "ERR" if row.error else ("ok " if s.fuzzy else "-- ")
         label = " ".join(v for v in cell.key if v)
@@ -511,15 +514,16 @@ def main(argv: Optional[List[str]] = None, *, llm: Optional[LLM] = None, embedde
 
     out = Path(args.out)
     code = 0
+    meter = MeteredLLM(llm)  # this invocation's spend, for the manifest (also after an abort)
     try:
-        result = run_ablation(items, docs, llm, grid, out, embedder=embedder,
+        result = run_ablation(items, docs, meter, grid, out, embedder=embedder,
                               rerankers=rerankers or default_rerankers(args.rerank_model), fresh=args.fresh,
                               rerank_depth=args.rerank_depth, prices=prices, max_errors=args.max_errors,
-                              progress=None if args.quiet else progress)
+                              progress=progress)
     except LLMError as e:
         print(f"error: {e}\nfinished rows are in {out}; rerun the same command to resume", file=stderr)
         code = 1
-        result = AblationResult(cells, read_results(out), tokens_estimated=not reports_usage(llm),
+        result = AblationResult(cells, read_results(out), ran=count, tokens_estimated=meter.estimated,
                                 n_items=len(items), item_keys={(it.doc_id, it.id) for it in items})
     except (OSError, ValueError, ImportError) as e:
         print(f"error: {e}", file=stderr)
@@ -536,7 +540,9 @@ def main(argv: Optional[List[str]] = None, *, llm: Optional[LLM] = None, embedde
                     "embedder": embedder_name, "evaluated": result.ran, "resumed": result.skipped}
         write_manifest(out, "ablation", RunRecord.for_llm(llm, command=prog("run_ablation.py"),
                                                           datasets=list(args.datasets), questions=len(items),
-                                                          settings=settings), append=not args.fresh)
+                                                          settings=settings,
+                                                          usage=TokenUsage.from_meter(meter, prices)),
+                       append=not args.fresh)
     summary = format_ablation(result, n_boot=args.n_boot, seed=args.seed, sig_metric=args.sig_metric)
     out.with_suffix(".md").write_text(summary + "\n", encoding="utf-8")
     print(summary, file=stdout)

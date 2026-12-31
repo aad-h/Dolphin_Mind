@@ -13,6 +13,10 @@ starts over. :attr:`Manifest.real` is true only when every recorded run used a k
 (:data:`REAL_BACKENDS`) with a model name, which is what ``run_report.py`` checks before presenting
 numbers as model results.
 
+Each record also carries the run's :class:`TokenUsage`: LLM calls, prompt / completion tokens, how
+many calls had their tokens estimated (~4 chars/token, because the backend reported no usage) and the
+cost when ``--prices`` was given. Records written before usage was tracked have ``usage = None``.
+
 No secrets are recorded: the base URL is reduced to its host, and API keys are never read here.
 """
 
@@ -22,7 +26,7 @@ import json
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 FORMAT = 1
@@ -71,6 +75,58 @@ def _host(url: Any) -> str:
 
 
 @dataclass
+class TokenUsage:
+    """LLM spend of one run: calls, tokens, whether any were estimated, and cost if priced."""
+
+    calls: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    estimated: bool = False  # some token counts are ~4 chars/token estimates, not backend-reported
+    estimated_calls: int = 0
+    cost_usd: Optional[float] = None  # None when no prices were given
+
+    @property
+    def total_tokens(self) -> int:
+        return self.prompt_tokens + self.completion_tokens
+
+    @classmethod
+    def from_meter(cls, meter: Any, prices: Optional[Tuple[float, float]] = None) -> "TokenUsage":
+        """Totals of a :class:`~dolphinmind.eval.runner.MeteredLLM` (anything with its counters).
+
+        ``prices`` is USD per 1M ``(input, output)`` tokens, as in ``--prices``.
+        """
+        p, c = int(meter.prompt_tokens), int(meter.completion_tokens)
+        est_calls = int(getattr(meter, "estimated_calls", 0))
+        cost = None if prices is None else round((p * prices[0] + c * prices[1]) / 1e6, 8)
+        return cls(int(meter.calls), p, c, est_calls > 0 or (bool(meter.estimated) and p + c > 0), est_calls, cost)
+
+    @classmethod
+    def total(cls, usages: Iterable["TokenUsage"]) -> "TokenUsage":
+        """The sum of ``usages``; the cost is ``None`` unless every part was priced."""
+        parts = list(usages)
+        costs = [u.cost_usd for u in parts]
+        cost = None if not parts or any(c is None for c in costs) else round(sum(c for c in costs if c), 8)
+        return cls(sum(u.calls for u in parts), sum(u.prompt_tokens for u in parts),
+                   sum(u.completion_tokens for u in parts), any(u.estimated for u in parts),
+                   sum(u.estimated_calls for u in parts), cost)
+
+    @classmethod
+    def from_dict(cls, d: Any) -> "TokenUsage":
+        if not isinstance(d, dict):
+            raise ValueError("usage must be an object")
+        known = {k: d[k] for k in cls.__dataclass_fields__ if k in d}
+        try:
+            out = cls(**known)
+            for name in ("calls", "prompt_tokens", "completion_tokens", "estimated_calls"):
+                setattr(out, name, int(getattr(out, name)))
+            out.estimated = bool(out.estimated)
+            out.cost_usd = None if out.cost_usd is None else float(out.cost_usd)
+        except (TypeError, ValueError) as e:
+            raise ValueError(f"bad usage: {e}") from e
+        return out
+
+
+@dataclass
 class RunRecord:
     """One invocation of an eval or ablation runner."""
 
@@ -84,6 +140,7 @@ class RunRecord:
     questions: int = 0  # questions evaluated in this invocation (per system / cell)
     settings: Dict[str, Any] = field(default_factory=dict)
     version: str = ""
+    usage: Optional[TokenUsage] = None  # None in records written before usage was tracked
 
     @classmethod
     def for_llm(cls, llm: Any, **kw: Any) -> "RunRecord":
@@ -100,6 +157,8 @@ class RunRecord:
         known = {k: d[k] for k in cls.__dataclass_fields__ if k in d}
         if not isinstance(known.get("backend"), str):
             raise ValueError("run record lacks a backend")
+        if known.get("usage") is not None:
+            known["usage"] = TokenUsage.from_dict(known["usage"])
         return cls(**known)
 
 
@@ -124,6 +183,17 @@ class Manifest:
     def mixed(self) -> bool:
         """Rows in the CSV may come from more than one backend or model."""
         return len(self.models) > 1
+
+    @property
+    def usage(self) -> Optional[TokenUsage]:
+        """Total spend of the runs that recorded it, ``None`` if none did (see :attr:`usage_complete`)."""
+        recorded = [r.usage for r in self.runs if r.usage is not None]
+        return TokenUsage.total(recorded) if recorded else None
+
+    @property
+    def usage_complete(self) -> bool:
+        """Every run recorded its usage (older records did not)."""
+        return bool(self.runs) and all(r.usage is not None for r in self.runs)
 
     def to_dict(self) -> Dict[str, Any]:
         return {"format": FORMAT, "kind": self.kind, "runs": [asdict(r) for r in self.runs]}
