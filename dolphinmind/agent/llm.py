@@ -105,6 +105,7 @@ class OpenAICompatLLM:
         self.max_retries, self.backoff, self._sleep = max_retries, backoff, sleep
         self.usage = Usage()
         self.last_usage: Dict[str, int] = {}
+        self.unreported_calls = 0  # successful calls whose response carried no usage
         self._usage_lock = threading.Lock()
         headers = {"Content-Type": "application/json"}
         if key:
@@ -134,8 +135,12 @@ class OpenAICompatLLM:
     def chat(self, messages: List[Message]) -> str:
         return self.chat_with_usage(messages)[0]
 
-    def chat_with_usage(self, messages: List[Message]) -> Tuple[str, Tuple[int, int]]:
-        """Reply plus ``(prompt_tokens, completion_tokens)`` reported for this call."""
+    def chat_with_usage(self, messages: List[Message]) -> Tuple[str, Optional[Tuple[int, int]]]:
+        """Reply plus ``(prompt_tokens, completion_tokens)`` reported for this call.
+
+        The usage is ``None`` when the server's response has no ``usage`` block (some local
+        servers omit it), so callers estimate instead of silently counting zero tokens.
+        """
         import httpx
 
         payload = {
@@ -162,15 +167,19 @@ class OpenAICompatLLM:
                 self._sleep(self._delay(attempt, retry_after))
         raise LLMError(f"giving up after {self.max_retries + 1} attempts: {last_err}")
 
-    def _parse(self, resp: Any) -> Tuple[str, Tuple[int, int]]:
+    def _parse(self, resp: Any) -> Tuple[str, Optional[Tuple[int, int]]]:
         try:
             data = resp.json()
             content = data["choices"][0]["message"]["content"]
         except (ValueError, KeyError, IndexError, TypeError) as e:
             raise LLMError(f"malformed response: {resp.text[:300]}") from e
-        usage = data.get("usage") or {}
-        last = {k: int(usage.get(k) or 0) for k in ("prompt_tokens", "completion_tokens", "total_tokens")}
+        usage = data.get("usage")
+        if not isinstance(usage, dict) or not ({"prompt_tokens", "completion_tokens"} & usage.keys()):
+            usage = None  # not reported: let the caller estimate rather than count zero
+        last = {k: int((usage or {}).get(k) or 0) for k in ("prompt_tokens", "completion_tokens", "total_tokens")}
         with self._usage_lock:
             self.usage.add(usage)
+            if usage is None:
+                self.unreported_calls += 1
             self.last_usage = last
-        return content or "", (last["prompt_tokens"], last["completion_tokens"])
+        return content or "", None if usage is None else (last["prompt_tokens"], last["completion_tokens"])

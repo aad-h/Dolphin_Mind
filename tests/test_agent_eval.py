@@ -133,7 +133,27 @@ def test_metered_llm_estimates_or_uses_backend_usage():
     assert not m.estimated
     m.chat([{"role": "user", "content": "hello"}])
     m.chat([{"role": "user", "content": "hello"}])
-    assert m.snapshot() == (14, 6)
+    assert m.snapshot() == (14, 6) and not m.estimated and m.estimated_calls == 0
+
+
+def test_metered_llm_flags_estimates_per_call():
+    """A backend with ``chat_with_usage`` whose server omits usage is estimated, and flagged as such."""
+    replies = [{"usage": {"prompt_tokens": 7, "completion_tokens": 3}}, {}]
+
+    def handler(request):
+        return httpx.Response(200, json={"choices": [{"message": {"content": "abcd"}}], **replies.pop(0)})
+
+    m = MeteredLLM(OpenAICompatLLM(model="m", api_key="", transport=httpx.MockTransport(handler)))
+    assert not m.estimated  # nothing called yet, and the backend can report usage
+    m.chat([{"role": "user", "content": "hello"}])
+    assert not m.estimated
+    m.chat([{"role": "user", "content": "x" * 40}])
+    assert m.estimated and m.estimated_calls == 1 and m.calls == 2 and m.snapshot() == (17, 4)
+
+    outer = MeteredLLM(ScriptedLLM(["abcd"]))
+    inner = MeteredLLM(outer)  # metering a metered backend keeps the estimate flag
+    inner.chat([{"role": "user", "content": "x" * 8}])
+    assert inner.estimated and outer.estimated and inner.snapshot() == outer.snapshot() == (2, 1)
 
 
 # -- the comparison ----------------------------------------------------------------------

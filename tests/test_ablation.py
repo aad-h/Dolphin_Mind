@@ -94,6 +94,22 @@ def test_run_ablation_writes_one_row_per_cell_and_question(bench, tmp_path):
     assert "Token counts are estimated" in md and "incomplete" not in md
 
 
+def test_server_without_usage_marks_tokens_estimated(bench, tmp_path):
+    import httpx
+
+    from dolphinmind.agent import OpenAICompatLLM
+
+    def handler(request):  # a local server that answers but reports no usage
+        return httpx.Response(200, json={"choices": [{"message": {"content": "not found"}}]})
+
+    api = OpenAICompatLLM(model="m", api_key="", transport=httpx.MockTransport(handler))
+    grid = AblationGrid(chunk_sizes=(64,), top_ks=(2,), systems=("truncation",))
+    res = run_ablation(bench.items[:2], {"hay": bench.text}, api, grid, tmp_path / "abl.csv")
+    assert res.ran == 2 and res.tokens_estimated
+    assert all(int(r["total_tokens"]) > 0 for r in res.rows)  # estimated, not silently zero
+    assert "Token counts are estimated" in format_ablation(res, n_boot=20)
+
+
 def test_resume_after_interruption_skips_finished_questions(bench, tmp_path):
     out, docs = tmp_path / "abl.csv", {"hay": bench.text}
     seen = []

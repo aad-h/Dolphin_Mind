@@ -277,7 +277,8 @@ def run_ablation(
                     progress(cell, row)
 
             reranker = get_reranker(cell.rerank) if cell.rerank else None
-            run_eval(todo, docs, llm, [cell.runner_system], cfg, embedder, write, reranker, index_store=store)
+            run = run_eval(todo, docs, llm, [cell.runner_system], cfg, embedder, write, reranker, index_store=store)
+            result.tokens_estimated = result.tokens_estimated or run.tokens_estimated  # e.g. a server omitting usage
     return result
 
 

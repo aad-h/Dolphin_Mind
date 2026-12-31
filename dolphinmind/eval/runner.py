@@ -112,16 +112,23 @@ class EvalConfig:
 class MeteredLLM:
     """Wrap an :class:`~dolphinmind.agent.llm.LLM` and count calls and tokens.
 
-    Uses the backend's per-call usage (``chat_with_usage``) when it has one, otherwise
-    estimates tokens from message lengths (``estimated`` is then ``True``). Counting is
-    thread-safe, so the parallel workers of a multi-agent run are metered exactly.
+    Uses the backend's per-call usage (``chat_with_usage``) when it reports one, otherwise
+    estimates tokens from message lengths. Whether a call was estimated is decided per call,
+    so a backend that has ``chat_with_usage`` but whose server omits usage is caught too;
+    ``estimated_calls`` counts those calls. Counting is thread-safe, so the parallel workers
+    of a multi-agent run are metered exactly.
     """
 
     def __init__(self, llm: LLM):
         self.llm = llm
-        self.estimated = not reports_usage(llm)
-        self.calls = self.prompt_tokens = self.completion_tokens = 0
+        self._may_estimate = not reports_usage(llm)
+        self.calls = self.prompt_tokens = self.completion_tokens = self.estimated_calls = 0
         self._lock = threading.Lock()
+
+    @property
+    def estimated(self) -> bool:
+        """Some counted tokens are ~4 chars/token estimates (before any call: whether they would be)."""
+        return self.estimated_calls > 0 or (self.calls == 0 and self._may_estimate)
 
     def chat_with_usage(self, messages: List[Message]) -> Tuple[str, Optional[Tuple[int, int]]]:
         reply, (p, c), estimated = metered_chat(self.llm, messages)
@@ -129,6 +136,7 @@ class MeteredLLM:
             self.prompt_tokens += p
             self.completion_tokens += c
             self.calls += 1
+            self.estimated_calls += estimated
         return reply, None if estimated else (p, c)
 
     def chat(self, messages: List[Message]) -> str:

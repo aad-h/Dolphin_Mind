@@ -75,6 +75,23 @@ def test_tracks_token_usage_across_calls():
     assert llm.last_usage == {"prompt_tokens": 20, "completion_tokens": 7, "total_tokens": 27}
 
 
+def test_missing_usage_is_reported_as_unknown_not_zero():
+    """Some local servers omit ``usage``: that must read as "unknown" (estimate it), never as 0 tokens."""
+    no_usage = httpx.Response(200, json={"choices": [{"message": {"content": "abcdefgh"}}]})
+    empty = httpx.Response(200, json={"choices": [{"message": {"content": "x"}}], "usage": {}})
+    llm, _ = _llm(Server(no_usage, empty, _ok("c", 4, 2)))
+    assert llm.chat_with_usage([{"role": "user", "content": "q"}]) == ("abcdefgh", None)
+    assert llm.chat_with_usage([{"role": "user", "content": "q"}]) == ("x", None)
+    assert llm.chat_with_usage([{"role": "user", "content": "q"}]) == ("c", (4, 2))
+    assert llm.unreported_calls == 2 and llm.usage.calls == 3 and llm.usage.total_tokens == 6
+
+    from dolphinmind.agent.budget import metered_chat
+
+    llm, _ = _llm(Server(httpx.Response(200, json={"choices": [{"message": {"content": "abcdefgh"}}]})))
+    reply, usage, estimated = metered_chat(llm, [{"role": "user", "content": "x" * 40}])
+    assert (reply, usage, estimated) == ("abcdefgh", (10, 2), True)
+
+
 def test_retries_transient_errors_with_backoff_and_retry_after():
     server = Server(
         httpx.ConnectError("refused"),
