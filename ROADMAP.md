@@ -100,7 +100,7 @@ wiring, docs/tests for a real gap); no filler commits.
 Same rules as rounds 1–2. Found by reviewing the harness after round 2: what the report still
 cannot tell, where results are noisy or slow to get, and gaps between the eval and real use.
 
-- [ ] 26. Token and cost provenance: record whether token counts were estimated, plus total prompt/completion tokens and cost, in the run manifest; `run_report.py` flags estimated tokens and shows the spend per CSV
+- [x] 26. Token and cost provenance: record whether token counts were estimated, plus total prompt/completion tokens and cost, in the run manifest; `run_report.py` flags estimated tokens and shows the spend per CSV
 - [ ] 27. Concurrent evaluation: `--workers N` in `run_agent_eval.py` / `run_ablation.py` (thread pool over questions, shared metered backend, row order and resumability unchanged, backend error limit still enforced)
 - [ ] 28. Repeated runs: `--repeats N` (with per-repeat seeds / temperature) and a report column for run-to-run spread, so CIs cover model variance as well as question sampling
 - [ ] 29. LLM-as-judge grading (opt-in): a judge backend scores each answer against the gold answer and evidence; `judge` column next to `fuzzy`, agreement with fuzzy match reported; scripted judge in tests

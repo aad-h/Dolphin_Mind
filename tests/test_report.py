@@ -14,7 +14,7 @@ import pytest
 
 from dolphinmind.eval import report
 from dolphinmind.eval.ablation import ABLATION_CSV_FIELDS
-from dolphinmind.eval.manifest import RunRecord, manifest_path, write_manifest
+from dolphinmind.eval.manifest import RunRecord, TokenUsage, manifest_path, write_manifest
 from dolphinmind.eval.report import (PENDING, breakdown_table, build_report, load_results, main, rerun_command,
                                      summary_table)
 from dolphinmind.eval.runner import CSV_FIELDS
@@ -186,6 +186,29 @@ def test_mixed_models_and_errors_become_limitations(tmp_path, eval_csv):
     bullets = report.limitations([res])
     assert any("more than one backend or model (openai:a, openai:b)" in b for b in bullets)
     assert any("1 backend error(s)" in b for b in bullets)
+
+
+def test_setup_shows_spend_and_flags_estimated_tokens(tmp_path, eval_csv, ablation_csv):
+    write_manifest(eval_csv, "eval", RunRecord("openai", "m", True, usage=TokenUsage(6, 1200, 34, cost_usd=0.0123)))
+    write_manifest(ablation_csv, "ablation", RunRecord("ScriptedLLM", usage=TokenUsage(4, 90, 10, True, 4)))
+    ev, ab = load_results(eval_csv), load_results(ablation_csv)
+    assert ev.spend == "6 calls, 1,234 tokens, $0.0123"
+    assert ab.spend == "4 calls, 100 tokens (estimated)"
+    text = build_report([ev, ab], tmp_path / "REPORT.md", n_boot=50, today=TODAY)
+    assert "| backend / model | questions | systems or cells | spend | status |" in text
+    assert "| 6 calls, 1,234 tokens, $0.0123 | real model |" in text
+    assert "Recorded spend across these files: 10 LLM calls, 1,334 tokens (some estimated)." in text  # cost: partial
+    bullets = report.limitations([ev, ab])
+    assert any("ablation.csv: token counts for 4 of 4 LLM calls are estimated" in b for b in bullets)
+    assert not any("agent_eval.csv: token counts" in b for b in bullets)
+
+    write_manifest(ablation_csv, "ablation", RunRecord("openai", "m", True), append=True)  # an older record
+    assert load_results(ablation_csv).spend == "4 calls, 100 tokens (estimated); some runs unrecorded"
+    manifest_path(ablation_csv).unlink()
+    assert load_results(ablation_csv).spend == "not recorded"
+    write_manifest(ablation_csv, "ablation", RunRecord("openai", "m", True, usage=TokenUsage(1, 5, 5, cost_usd=1.0)))
+    text = build_report([ev, load_results(ablation_csv)], tmp_path / "REPORT.md", n_boot=50, today=TODAY)
+    assert "Recorded spend across these files: 7 LLM calls, 1,244 tokens and $1.0123." in text
 
 
 def test_figures_are_written_and_linked_relative_to_the_report(tmp_path, eval_csv, monkeypatch):

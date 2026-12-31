@@ -15,6 +15,10 @@ the top says the report is not final, and the "Still to run" checklist gives the
 replace them. A CSV without a manifest counts as unverified unless ``--model`` names the model that
 produced it (a claim made on the command line, and the report says so). With no inputs at all every
 section is a placeholder, which gives the skeleton of the report before any run.
+
+The setup table also shows what each CSV cost: LLM calls, tokens and USD (when the run had
+``--prices``), from the usage recorded in the manifest. Token counts that were estimated (~4 chars per
+token, because the backend reported no usage) are marked, and the limitations say so.
 """
 
 from __future__ import annotations
@@ -35,7 +39,7 @@ from .charts import _REQUIRED as _CHART_COLUMNS
 from .dataset import DIFFICULTIES, QUESTION_TYPES
 from .errors import _REQUIRED as _ERROR_COLUMNS
 from .errors import CORRECTNESS, classify, error_breakdown, format_errors
-from .manifest import Manifest, read_manifest
+from .manifest import Manifest, TokenUsage, read_manifest
 from .metrics import Estimate, bootstrap_ci
 from .significance import compare_systems, format_significance, values_by_system
 
@@ -113,6 +117,22 @@ class Results:
         if self.real:
             return "real model" + (" (mixed models)" if self.manifest is not None and self.manifest.mixed else "")
         return f"{PENDING}: {self.reason}"
+
+    @property
+    def usage(self) -> Optional[TokenUsage]:
+        """The recorded LLM spend behind this CSV, ``None`` without a manifest that recorded it."""
+        return self.manifest.usage if self.manifest is not None else None
+
+    @property
+    def spend(self) -> str:
+        """Setup-table cell: calls, tokens (marked when estimated) and cost, or why there is none."""
+        u = self.usage
+        if u is None:
+            return "not recorded"
+        tokens = f"{u.total_tokens:,} tokens" + (" (estimated)" if u.estimated else "")
+        cost = f", ${u.cost_usd:.4f}" if u.cost_usd is not None else ""
+        partial = "; some runs unrecorded" if self.manifest is not None and not self.manifest.usage_complete else ""
+        return f"{u.calls:,} calls, {tokens}{cost}{partial}"
 
     @property
     def datasets(self) -> List[str]:
@@ -325,6 +345,10 @@ def limitations(results: Sequence[Results], metric: str = "fuzzy") -> List[str]:
             out.append(f"{name}: rows come from more than one backend or model ({', '.join(res.manifest.models)}).")
         if res.manifest_error:
             out.append(f"{name}: the run manifest could not be read ({res.manifest_error}).")
+        if (u := res.usage) is not None and u.estimated:
+            share = f"{u.estimated_calls} of {u.calls}" if u.estimated_calls else "some"
+            out.append(f"{name}: token counts for {share} LLM calls are estimated (~4 characters per token) because "
+                       "the backend reported no usage, so token and cost figures are approximate.")
     return out
 
 
@@ -359,11 +383,18 @@ def build_report(results: Sequence[Results], report_path: str | Path, *, title: 
 
     out += ["## Setup", ""]
     if results:
-        out += ["| results | kind | backend / model | questions | systems or cells | status |",
-                "|---|---|---|---|---|---|"]
+        out += ["| results | kind | backend / model | questions | systems or cells | spend | status |",
+                "|---|---|---|---|---|---|---|"]
         for r in results:
             out.append(f"| `{_rel(r.path, report_dir)}` | {r.kind} | {r.source} | {r.n_questions} | {len(r.groups)} "
-                       f"| {r.status} |")
+                       f"| {r.spend} | {r.status} |")
+        recorded = [u for r in results if (u := r.usage) is not None]
+        if len(recorded) > 1:
+            total = TokenUsage.total(recorded)
+            cost = f" and ${total.cost_usd:.4f}" if total.cost_usd is not None else ""
+            est = " (some estimated)" if total.estimated else ""
+            out += ["", f"Recorded spend across these files: {total.calls:,} LLM calls, "
+                        f"{total.total_tokens:,} tokens{est}{cost}."]
     else:
         out.append(f"_{PENDING.capitalize()}: generate a dataset (`{DATASET_COMMAND}`) and run the commands below._")
 

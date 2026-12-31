@@ -522,9 +522,11 @@ python run_agent_eval.py data/haystack20000.jsonl --model gpt-4o-mini --prices 0
 
 The `.run.json` manifest records the backend (`openai`, `hf`, or the class name of an injected
 backend such as `ScriptedLLM`), the model name, the endpoint host (never the key or full URL),
-datasets, question count and settings. `run_ablation.py` appends one record per invocation that
-added rows, since its CSV is resumed across runs. `run_report.py` reads it to tell real-model
-results from pipeline checks.
+datasets, question count and settings, plus the invocation's spend: LLM calls, prompt and
+completion tokens, whether (and for how many calls) tokens were estimated, and the cost when
+`--prices` is given. `run_ablation.py` appends one record per invocation that added rows, since
+its CSV is resumed across runs (an interrupted run is recorded too). `run_report.py` reads it to
+tell real-model results from pipeline checks and to show what each CSV cost.
 
 Each item's document is read from `<dataset dir>/<doc_id>.txt` (what the generator
 writes) or `--doc book.txt`. Useful flags: `--systems dolphinmind,bm25,hybrid`,
@@ -536,7 +538,8 @@ judge calls count towards each question's tokens), `--search-retriever semantic|
 (the ranking behind the agents' `search_doc`; `bm25` needs no embedder). For the single-pass
 systems `evidence_recall` is retrieval recall (did the evidence reach the model?).
 Tokens come from the API's reported usage, or are estimated at ~4 chars/token
-(flagged in the summary) for local models; backend errors count as wrong answers.
+(flagged in the summary) for local models and for servers whose responses omit `usage`;
+backend errors count as wrong answers.
 
 The summary ends with **paired significance tests** between the systems, since they answer
 the same questions: overlapping CIs can hide a reliable per-question difference. For
@@ -627,7 +630,8 @@ only show that the pipeline works, so label them as such wherever they appear.
 
 ### Report
 
-`run_report.py` turns saved results into a `REPORT.md`: a setup table (backend and model per CSV),
+`run_report.py` turns saved results into a `REPORT.md`: a setup table (backend, model and recorded
+spend per CSV, with estimated token counts marked and listed under limitations),
 then per eval or ablation CSV the overall table with 95% bootstrap CIs, accuracy by question type
 and difficulty, wrong answers by cause, paired significance (all pairs, `--baseline`, or each
 ablation cell against the best one) and the two charts, followed by limitations and a
