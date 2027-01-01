@@ -231,12 +231,16 @@ def run_ablation(
     prices: Optional[Tuple[float, float]] = None,
     max_errors: int = 5,
     progress: Optional[Callable[[Cell, EvalRow], None]] = None,
+    workers: int = 1,
 ) -> AblationResult:
     """Evaluate every cell of ``grid`` on ``items``, appending one CSV row per (cell, question) to ``out``.
 
     Questions already in ``out`` (without an error) are skipped unless ``fresh``. Raises
     :class:`~dolphinmind.agent.llm.LLMError` after more than ``max_errors`` backend failures across
     the grid; every row finished before that is already on disk, so a rerun resumes.
+
+    ``workers`` evaluates that many questions of a cell at once (cells still run one after another);
+    rows reach the CSV and ``progress`` in the same order as with one worker.
     """
     cells = grid.cells()
     if embedder is None and (need := sorted({c.system for c in cells if c.needs_embedder})):
@@ -262,7 +266,7 @@ def run_ablation(
             if not todo:
                 continue
             cfg = cell.config(grid.overlap_ratio, prices=prices, rerank_depth=rerank_depth,
-                              max_errors=max_errors - errors)
+                              max_errors=max_errors - errors, workers=workers)
 
             def write(i: int, n: int, row: EvalRow, cell: Cell = cell) -> None:
                 nonlocal errors
@@ -431,6 +435,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--limit", type=int, help="only the first N questions (after --types)")
     p.add_argument("--prices", help="USD per 1M tokens as IN,OUT (e.g. 0.15,0.60) to report cost")
     p.add_argument("--max-errors", type=int, default=5, help="abort after this many backend errors (default: 5)")
+    p.add_argument("--workers", type=int, default=1,
+                   help="questions of a cell evaluated concurrently (default: 1; openai backend only)")
     p.add_argument("--sig-metric", choices=METRICS, default="fuzzy",
                    help="metric for the paired tests against the best cell (default: fuzzy)")
     p.add_argument("--n-boot", type=int, default=2000, help="bootstrap resamples (default: 2000)")
@@ -464,7 +470,9 @@ def main(argv: Optional[List[str]] = None, *, llm: Optional[LLM] = None, embedde
             rerankers=_csv_list(args.rerankers), systems=_csv_list(args.systems), overlap_ratio=args.overlap_ratio,
         )
         prices = _parse_prices(args.prices) if args.prices else None
-        EvalConfig(rerank_depth=args.rerank_depth)  # validate early
+        EvalConfig(rerank_depth=args.rerank_depth, workers=args.workers)  # validate early
+        if args.workers > 1 and args.backend == "hf" and llm is None:
+            raise ValueError("--workers > 1 needs an HTTP backend (--backend openai); a local model runs one at a time")
         items, docs = load_datasets(args.datasets, args.doc)
     except (OSError, ValueError) as e:
         print(f"error: {e}", file=stderr)
@@ -519,7 +527,7 @@ def main(argv: Optional[List[str]] = None, *, llm: Optional[LLM] = None, embedde
         result = run_ablation(items, docs, meter, grid, out, embedder=embedder,
                               rerankers=rerankers or default_rerankers(args.rerank_model), fresh=args.fresh,
                               rerank_depth=args.rerank_depth, prices=prices, max_errors=args.max_errors,
-                              progress=progress)
+                              progress=progress, workers=args.workers)
     except LLMError as e:
         print(f"error: {e}\nfinished rows are in {out}; rerun the same command to resume", file=stderr)
         code = 1
@@ -537,7 +545,8 @@ def main(argv: Optional[List[str]] = None, *, llm: Optional[LLM] = None, embedde
         settings = {"systems": list(grid.systems), "chunk_sizes": list(grid.chunk_sizes), "top_ks": list(grid.top_ks),
                     "max_steps": list(grid.max_steps), "retrievers": list(grid.retrievers),
                     "rerankers": list(grid.rerankers), "overlap_ratio": grid.overlap_ratio,
-                    "embedder": embedder_name, "evaluated": result.ran, "resumed": result.skipped}
+                    "embedder": embedder_name, "workers": args.workers, "evaluated": result.ran,
+                    "resumed": result.skipped}
         write_manifest(out, "ablation", RunRecord.for_llm(llm, command=prog("run_ablation.py"),
                                                           datasets=list(args.datasets), questions=len(items),
                                                           settings=settings,

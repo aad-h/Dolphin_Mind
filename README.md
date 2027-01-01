@@ -541,6 +541,12 @@ Tokens come from the API's reported usage, or are estimated at ~4 chars/token
 (flagged in the summary) for local models and for servers whose responses omit `usage`;
 backend errors count as wrong answers.
 
+`--workers 8` evaluates up to eight questions at once against the backend (HTTP backends only;
+a local `hf` model runs one at a time). Rows, their order, per-question token counts and the
+`--max-errors` abort are the same as with one worker; only `latency_s` changes, since it is wall
+time per question and includes waiting for a busy server. `run_ablation.py` takes the same flag
+(questions within a cell run concurrently, cells one after another) and stays resumable.
+
 The summary ends with **paired significance tests** between the systems, since they answer
 the same questions: overlapping CIs can hide a reliable per-question difference. For
 accuracy (`exact`/`fuzzy`) the primary test is the exact McNemar test on the questions only
@@ -570,7 +576,8 @@ step budget, retriever and reranker, since the agent picks `k` per `search_doc` 
 the grid is deduplicated before anything runs and chunk embeddings are shared between cells
 with the same chunking. Overlap is `--overlap-ratio` × chunk size (default 0.25). Rows are
 written as each question finishes: after an interruption or a backend abort, rerunning the
-same command resumes where it stopped and retries failed questions (`--fresh` starts over).
+same command resumes where it stopped and retries failed questions (`--fresh` starts over);
+`--workers N` runs N questions of a cell at a time without changing that.
 The markdown table has one row per cell with bootstrap 95% CIs; incomplete cells are marked.
 A second table tests every cell against the best one on the same questions (McNemar /
 paired bootstrap, Holm-corrected; `--sig-metric` picks the metric).

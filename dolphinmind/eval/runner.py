@@ -388,12 +388,21 @@ def _run_concurrently(
     Results that finish early wait until every earlier task is done, so callers see exactly the
     sequential order (and an ablation CSV stays resumable). Failures are counted by ``check`` as
     they finish; once it raises, queued tasks are cancelled, running ones are waited for, the rows
-    finished in order so far have been recorded, and the error propagates.
+    finished in order so far have been recorded, and the error propagates. Any other exception
+    (e.g. from ``record`` or an interrupt) stops the run without recording anything further.
     """
     pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="dolphin-eval")
     futures: Dict[Future, int] = {}
     done: Dict[int, EvalRow] = {}
     nxt = 0
+
+    def flush() -> None:
+        nonlocal nxt
+        while nxt in done:
+            row = done.pop(nxt)
+            nxt += 1
+            record(row)
+
     try:
         for i, (item, system) in enumerate(tasks):
             futures[pool.submit(contextvars.copy_context().run, evaluate, item, system)] = i
@@ -402,16 +411,13 @@ def _run_concurrently(
             finished, pending = wait(pending, return_when=FIRST_COMPLETED)
             for fut in sorted(finished, key=futures.__getitem__):  # deterministic error counting
                 row, failure = fut.result()
-                check(failure)  # raises before the aborting row is kept, as in a sequential run
+                try:
+                    check(failure)  # raises before the aborting row is kept, as in a sequential run
+                except LLMError:
+                    flush()  # keep everything that finished in order before the abort
+                    raise
                 done[futures[fut]] = row
-            while nxt in done:
-                record(done.pop(nxt))
-                nxt += 1
-    except BaseException:
-        while nxt in done:  # keep everything that finished in order before the abort
-            record(done.pop(nxt))
-            nxt += 1
-        raise
+            flush()
     finally:
         pool.shutdown(wait=True, cancel_futures=True)
 
@@ -655,6 +661,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-steps", type=int, default=6, help="agent tool-call budget (default: 6)")
     p.add_argument("--prices", help="USD per 1M tokens as IN,OUT (e.g. 0.15,0.60) to report cost")
     p.add_argument("--max-errors", type=int, default=5, help="abort after this many backend errors (default: 5)")
+    p.add_argument("--workers", type=int, default=1,
+                   help="questions evaluated concurrently against the backend (default: 1; openai backend only)")
     p.add_argument("--baseline", help="compare every other system against this one in the significance table "
                                       "(default: all pairs)")
     p.add_argument("--sig-metric", choices=METRICS, default="fuzzy",
@@ -743,7 +751,9 @@ def main(argv: Optional[List[str]] = None, *, llm: Optional[LLM] = None, embedde
     try:
         cfg = EvalConfig(args.chunk_size, args.overlap, args.top_k, args.context_words, args.max_steps,
                          _parse_prices(args.prices) if args.prices else None, args.max_errors, args.rerank_depth,
-                         args.search_retriever)
+                         args.search_retriever, workers=args.workers)
+        if args.workers > 1 and args.backend == "hf" and llm is None:
+            raise ValueError("--workers > 1 needs an HTTP backend (--backend openai); a local model runs one at a time")
         items, docs = load_datasets(args.datasets, args.doc)
     except (OSError, ValueError) as e:
         print(f"error: {e}", file=stderr)

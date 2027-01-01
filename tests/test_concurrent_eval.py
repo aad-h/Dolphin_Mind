@@ -150,3 +150,87 @@ def test_tallies_follow_the_context_and_stay_per_meter():
     assert mine == [40, 8] and theirs == [40, 8]  # each meter counted the calls once
     outer.chat(msg)  # outside the context: no tally grows
     assert theirs == [40, 8] and outer.calls == 5
+
+
+# -- command line: run_agent_eval.py and run_ablation.py ---------------------------------
+
+import csv  # noqa: E402
+import io  # noqa: E402
+
+from dolphinmind.eval import save_jsonl  # noqa: E402
+from dolphinmind.eval.ablation import AblationGrid, read_results, run_ablation  # noqa: E402
+from dolphinmind.eval.ablation import main as ablation_main  # noqa: E402
+from dolphinmind.eval.manifest import read_manifest  # noqa: E402
+from dolphinmind.eval.runner import main as eval_main  # noqa: E402
+
+
+@pytest.fixture
+def dataset(tmp_path, bench):
+    (tmp_path / "hay.txt").write_text(bench.text, encoding="utf-8")
+    save_jsonl(bench.items, tmp_path / "hay.jsonl")
+    return tmp_path / "hay.jsonl"
+
+
+def _run(main, argv, **kw):
+    out, err = io.StringIO(), io.StringIO()
+    return main(argv, stdout=out, stderr=err, **kw), out.getvalue(), err.getvalue()
+
+
+def _csv_rows(path):
+    with open(path, newline="", encoding="utf-8") as f:
+        return [{k: v for k, v in r.items() if k != "latency_s"} for r in csv.DictReader(f)]
+
+
+def test_eval_cli_workers_match_a_sequential_run(dataset, bench, tmp_path):
+    argv = [str(dataset), "--systems", "truncation,bm25,react", "--chunk-size", "128", "--overlap", "32",
+            "--top-k", "4", "--n-boot", "20", "--quiet", "--embedder", "hashing"]
+    one, many = tmp_path / "one.csv", tmp_path / "many.csv"
+    assert _run(eval_main, argv + ["--out", str(one)], llm=_UsageReader(bench.items))[0] == 0
+    code, _, err = _run(eval_main, argv + ["--out", str(many), "--workers", "4"], llm=_SlowReader(bench.items))
+    assert code == 0, err
+    drop = {"prompt_tokens", "completion_tokens", "total_tokens"}  # _SlowReader's tokens are estimated
+    strip = lambda rows: [{k: v for k, v in r.items() if k not in drop} for r in rows]  # noqa: E731
+    assert strip(_csv_rows(many)) == strip(_csv_rows(one))
+    assert read_manifest(many).runs[-1].settings["workers"] == 4
+
+
+def test_ablation_workers_match_and_resume(dataset, bench, tmp_path):
+    grid = AblationGrid(chunk_sizes=(64, 128), top_ks=(2,), max_steps=(4,), retrievers=("bm25",),
+                        systems=("truncation", "retrieve", "react"))
+    docs = {"hay": bench.text}
+    seq = run_ablation(bench.items, docs, _UsageReader(bench.items), grid, tmp_path / "seq.csv")
+
+    out, seen = tmp_path / "par.csv", []
+
+    def stop_after_seven(cell, row):
+        seen.append(row)
+        if len(seen) == 7:
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        run_ablation(bench.items, docs, _UsageReader(bench.items), grid, out, progress=stop_after_seven, workers=3)
+    assert len(read_results(out)) == 7  # rows reach the CSV in order as they finish
+    res = run_ablation(bench.items, docs, _UsageReader(bench.items), grid, out, workers=3)
+    assert (res.skipped, res.ran) == (7, len(seq.rows) - 7)
+    assert _csv_rows(out) == _csv_rows(tmp_path / "seq.csv")  # same rows, same order, nothing duplicated
+
+
+def test_ablation_cli_records_workers_and_aborts_on_errors(dataset, bench, tmp_path):
+    from test_agent_eval import _Flaky
+
+    out_csv = tmp_path / "abl.csv"
+    argv = [str(dataset), "--chunk-sizes", "64", "--top-ks", "2", "--max-steps", "4", "--n-boot", "20",
+            "--quiet", "--out", str(out_csv)]
+    code, _, err = _run(ablation_main, argv + ["--workers", "3"], llm=_SlowReader(bench.items))
+    assert code == 0, err
+    assert read_manifest(out_csv).runs[-1].settings["workers"] == 3
+    code, _, err = _run(ablation_main, argv + ["--workers", "3", "--max-errors", "1", "--fresh"], llm=_Flaky(9))
+    assert code == 1 and "rerun the same command to resume" in err
+
+
+@pytest.mark.parametrize("main", [eval_main, ablation_main])
+def test_workers_flag_validation(main, dataset):
+    code, _, err = _run(main, [str(dataset), "--workers", "0"], llm=ReaderLLM([]))
+    assert code == 2 and "workers" in err
+    code, _, err = _run(main, [str(dataset), "--workers", "2", "--backend", "hf"])
+    assert code == 2 and "HTTP backend" in err
