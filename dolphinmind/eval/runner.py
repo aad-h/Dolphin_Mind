@@ -32,15 +32,23 @@ Token counts come from the backend's own usage counter when it has one
 (:class:`~dolphinmind.agent.OpenAICompatLLM`); otherwise they are estimated at
 ~4 characters per token and the summary says so. Questions whose backend call
 fails count as wrong (prediction ``"[error]"``).
+
+``EvalConfig.workers`` (``--workers N``) evaluates up to N (question, system) pairs at once in
+a thread pool sharing the one backend. Tokens are attributed per question through a context
+variable rather than by diffing the shared counter, so the counts stay exact; rows, progress
+callbacks and the CSV keep the sequential order, and the backend error limit still applies.
+Latency is wall time per question, so it includes any wait for a busy backend.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextvars
 import csv
 import sys
 import threading
 import time
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, TextIO, Tuple, Union, cast
@@ -91,12 +99,13 @@ class EvalConfig:
     max_errors: int = 5
     rerank_depth: int = 20  # candidates read from the base ranking when a reranker is set
     search_retriever: Optional[str] = None  # agents' search_doc: None = semantic with an embedder, else bm25
+    workers: int = 1  # (question, system) pairs evaluated concurrently against the shared backend
 
     def __post_init__(self) -> None:
         if self.overlap >= self.chunk_size:
             raise ValueError("overlap must be smaller than chunk_size")
-        if min(self.chunk_size, self.top_k, self.max_steps, self.rerank_depth) < 1:
-            raise ValueError("chunk_size, top_k, max_steps and rerank_depth must be >= 1")
+        if min(self.chunk_size, self.top_k, self.max_steps, self.rerank_depth, self.workers) < 1:
+            raise ValueError("chunk_size, top_k, max_steps, rerank_depth and workers must be >= 1")
         if self.context_words is not None and self.context_words < 1:
             raise ValueError("context_words must be >= 1")
         if self.search_retriever is not None and self.search_retriever not in SEARCH_RETRIEVERS:
@@ -117,6 +126,10 @@ class MeteredLLM:
     so a backend that has ``chat_with_usage`` but whose server omits usage is caught too;
     ``estimated_calls`` counts those calls. Counting is thread-safe, so the parallel workers
     of a multi-agent run are metered exactly.
+
+    :meth:`tally` additionally attributes calls to one unit of work (e.g. one question) while
+    other threads use the same meter: every call made in the current context, including from
+    threads started with ``asyncio.to_thread`` (which copy the context), is added to it.
     """
 
     def __init__(self, llm: LLM):
@@ -124,6 +137,18 @@ class MeteredLLM:
         self._may_estimate = not reports_usage(llm)
         self.calls = self.prompt_tokens = self.completion_tokens = self.estimated_calls = 0
         self._lock = threading.Lock()
+        # one variable per meter, so nested meters never charge each other's tallies
+        self._tally: contextvars.ContextVar[Optional[List[int]]] = contextvars.ContextVar(
+            f"metered_llm_tally_{id(self)}", default=None)
+
+    def tally(self) -> List[int]:
+        """Start attributing calls in the current context to a new ``[prompt, completion]`` pair and return it.
+
+        Run the work in a fresh context (``contextvars.copy_context().run``) so the tally ends with it.
+        """
+        counts = [0, 0]
+        self._tally.set(counts)
+        return counts
 
     @property
     def estimated(self) -> bool:
@@ -137,6 +162,9 @@ class MeteredLLM:
             self.completion_tokens += c
             self.calls += 1
             self.estimated_calls += estimated
+            if (counts := self._tally.get()) is not None:
+                counts[0] += p
+                counts[1] += c
         return reply, None if estimated else (p, c)
 
     def chat(self, messages: List[Message]) -> str:
@@ -164,6 +192,8 @@ class DocIndex:
         self.text, self.cfg, self.embedder, self.reranker = text, cfg, embedder, reranker
         self._ranked: Dict[str, Retriever] = {}
         self._store: Dict[str, Any] = {} if store is None else store
+        # lazy builds may be requested by several eval workers at once; reentrant because hybrid builds the others
+        self._lock: threading.RLock = self._store.setdefault("lock", threading.RLock())
         if "doc" not in self._store:
             self._store["doc"] = Document(text, cfg.chunk_size, cfg.overlap)
             self._store["naive_chunks"] = fixed_chunks(text, cfg.chunk_size) or [text]
@@ -171,13 +201,13 @@ class DocIndex:
         self.naive_chunks: List[str] = self._store["naive_chunks"]
         if (self.doc.chunk_size, self.doc.overlap) != (cfg.chunk_size, cfg.overlap):
             raise ValueError("store was built with a different chunking")
-        self._toolbox: Optional[Toolbox] = None
         self._truncated: Optional[str] = None
 
     def _shared(self, key: str, build: Callable[[], Any]) -> Any:
-        if key not in self._store:
-            self._store[key] = build()
-        return self._store[key]
+        with self._lock:
+            if key not in self._store:
+                self._store[key] = build()
+            return self._store[key]
 
     def _need_embedder(self) -> Any:
         if self.embedder is None:
@@ -186,9 +216,10 @@ class DocIndex:
 
     @property
     def truncated(self) -> str:
-        if self._truncated is None:
-            self._truncated = " ".join(self.text.split()[: self.cfg.budget_words])
-        return self._truncated
+        with self._lock:
+            if self._truncated is None:
+                self._truncated = " ".join(self.text.split()[: self.cfg.budget_words])
+            return self._truncated
 
     @property
     def semantic(self) -> SemanticRetriever:
@@ -216,16 +247,18 @@ class DocIndex:
 
     def ranked(self, name: str) -> Retriever:
         """The retriever named ``semantic``, ``naive``, ``bm25`` or ``hybrid``, reranked when a reranker is set."""
-        if name not in self._ranked:
-            self._ranked[name] = rerank(getattr(self, name), self.reranker, self.cfg.rerank_depth)
-        return self._ranked[name]
+        with self._lock:
+            if name not in self._ranked:
+                self._ranked[name] = rerank(getattr(self, name), self.reranker, self.cfg.rerank_depth)
+            return self._ranked[name]
 
     def toolbox(self) -> Toolbox:
-        """The agent's toolbox, reset for a new question (``search_doc`` ranks with :attr:`search_retriever`)."""
-        if self._toolbox is None:
-            self._toolbox = Toolbox(self.doc, self.ranked(self.search_retriever))
-        self._toolbox.reset()
-        return self._toolbox
+        """A fresh agent toolbox for one question (``search_doc`` ranks with :attr:`search_retriever`).
+
+        Each call returns a new :class:`Toolbox` over the shared, already-built index, so concurrent
+        questions never mix up which chunks they were shown.
+        """
+        return Toolbox(self.doc, self.ranked(self.search_retriever))
 
 
 # -- systems -------------------------------------------------------------------------
@@ -343,6 +376,46 @@ def _needs_embedder(systems: Sequence[str], cfg: EvalConfig) -> set:
     return need
 
 
+def _run_concurrently(
+    tasks: Sequence[Tuple[EvalItem, str]],
+    evaluate: Callable[[EvalItem, str], Tuple[EvalRow, Optional[LLMError]]],
+    check: Callable[[Optional[LLMError]], None],
+    record: Callable[[EvalRow], None],
+    workers: int,
+) -> None:
+    """Evaluate ``tasks`` on a thread pool, handing results to ``record`` in task order.
+
+    Results that finish early wait until every earlier task is done, so callers see exactly the
+    sequential order (and an ablation CSV stays resumable). Failures are counted by ``check`` as
+    they finish; once it raises, queued tasks are cancelled, running ones are waited for, the rows
+    finished in order so far have been recorded, and the error propagates.
+    """
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="dolphin-eval")
+    futures: Dict[Future, int] = {}
+    done: Dict[int, EvalRow] = {}
+    nxt = 0
+    try:
+        for i, (item, system) in enumerate(tasks):
+            futures[pool.submit(contextvars.copy_context().run, evaluate, item, system)] = i
+        pending = set(futures)
+        while pending:
+            finished, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for fut in sorted(finished, key=futures.__getitem__):  # deterministic error counting
+                row, failure = fut.result()
+                check(failure)  # raises before the aborting row is kept, as in a sequential run
+                done[futures[fut]] = row
+            while nxt in done:
+                record(done.pop(nxt))
+                nxt += 1
+    except BaseException:
+        while nxt in done:  # keep everything that finished in order before the abort
+            record(done.pop(nxt))
+            nxt += 1
+        raise
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
 def run_eval(
     items: Sequence[EvalItem],
     docs: Dict[str, str],
@@ -360,6 +433,9 @@ def run_eval(
     factory taking the metered backend, e.g. ``LLMReranker``, to have its calls counted per question.
     ``index_store`` (an empty dict to start) keeps chunks and built retrievers keyed by
     ``(doc_id, chunk_size, overlap)`` so repeated calls with the same embedder don't re-embed.
+
+    With ``cfg.workers > 1`` the (question, system) pairs run concurrently on a thread pool;
+    ``progress`` is still called from the calling thread, in the same order as sequentially.
 
     Raises ``ValueError`` for unknown systems, missing documents or a missing
     embedder, and :class:`~dolphinmind.agent.llm.LLMError` once more than
@@ -383,38 +459,54 @@ def run_eval(
     else:
         resolved = cast(Optional[Reranker], reranker)
     indexes: Dict[str, DocIndex] = {}
-    rows: List[EvalRow] = []
-    errors, total = 0, len(items) * len(systems)
-    for item in items:
-        idx = indexes.get(item.doc_id)
-        if idx is None:
+    for item in items:  # built up front (chunking only; retrievers stay lazy) so workers share them
+        if item.doc_id not in indexes:
             store = None if index_store is None else \
                 index_store.setdefault((item.doc_id, cfg.chunk_size, cfg.overlap), {})
-            idx = indexes[item.doc_id] = DocIndex(docs[item.doc_id], cfg, embedder, resolved, store)
-        for system in systems:
-            (p0, c0), t0 = metered.snapshot(), time.perf_counter()
-            error = ""
-            try:
-                pred = _RUNNERS[system](metered, idx, item.question)
-            except LLMError as e:
-                errors += 1
-                if errors > cfg.max_errors:
-                    raise LLMError(f"aborting after {errors} backend errors; last: {e}") from e
-                pred, error = Prediction(ERROR_ANSWER), str(e) or type(e).__name__
-            latency = time.perf_counter() - t0
-            p1, c1 = metered.snapshot()
-            score = score_question(
-                item, pred.answer, pred.cited_chunks, pred.citations, tool_calls=pred.tool_calls,
-                prompt_tokens=p1 - p0, completion_tokens=c1 - c0, latency_s=latency,
-                prices=cfg.prices, system=system,
-                # what a failed run had already shown the model is lost, so leave it undefined
-                seen_chunks=None if error else
-                pred.cited_chunks if pred.seen_chunks is None else pred.seen_chunks,
-                dropped_citations=pred.dropped_citations, stopped=pred.stopped,
-            )
-            rows.append(EvalRow(score, item.doc_id, error))
-            if progress:
-                progress(len(rows), total, rows[-1])
+            indexes[item.doc_id] = DocIndex(docs[item.doc_id], cfg, embedder, resolved, store)
+    tasks = [(item, system) for item in items for system in systems]
+    rows: List[EvalRow] = []
+    errors, total = 0, len(tasks)
+
+    def evaluate(item: EvalItem, system: str) -> Tuple[EvalRow, Optional[LLMError]]:
+        counts = metered.tally()  # this question's tokens, whatever other workers are doing
+        t0 = time.perf_counter()
+        error, failure = "", None
+        try:
+            pred = _RUNNERS[system](metered, indexes[item.doc_id], item.question)
+        except LLMError as e:
+            pred, error, failure = Prediction(ERROR_ANSWER), str(e) or type(e).__name__, e
+        latency = time.perf_counter() - t0
+        score = score_question(
+            item, pred.answer, pred.cited_chunks, pred.citations, tool_calls=pred.tool_calls,
+            prompt_tokens=counts[0], completion_tokens=counts[1], latency_s=latency,
+            prices=cfg.prices, system=system,
+            # what a failed run had already shown the model is lost, so leave it undefined
+            seen_chunks=None if error else
+            pred.cited_chunks if pred.seen_chunks is None else pred.seen_chunks,
+            dropped_citations=pred.dropped_citations, stopped=pred.stopped,
+        )
+        return EvalRow(score, item.doc_id, error), failure
+
+    def record(row: EvalRow) -> None:
+        rows.append(row)
+        if progress:
+            progress(len(rows), total, row)
+
+    def check(failure: Optional[LLMError]) -> None:
+        nonlocal errors
+        if failure is not None:
+            errors += 1
+            if errors > cfg.max_errors:
+                raise LLMError(f"aborting after {errors} backend errors; last: {failure}") from failure
+
+    if cfg.workers == 1 or total <= 1:
+        for item, system in tasks:
+            row, failure = contextvars.copy_context().run(evaluate, item, system)
+            check(failure)
+            record(row)
+    else:
+        _run_concurrently(tasks, evaluate, check, record, cfg.workers)
     name = getattr(resolved, "name", "rerank") if resolved is not None else ""
     return EvalRun(rows, tokens_estimated=metered.estimated, rerank=name,
                    rerank_depth=cfg.rerank_depth if resolved is not None else 0,
