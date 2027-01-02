@@ -38,6 +38,13 @@ a thread pool sharing the one backend. Tokens are attributed per question throug
 variable rather than by diffing the shared counter, so the counts stay exact; rows, progress
 callbacks and the CSV keep the sequential order, and the backend error limit still applies.
 Latency is wall time per question, so it includes any wait for a busy backend.
+
+``EvalConfig.repeats`` (``--repeats N``) answers every question N times, each run under its own
+sampling seed (``sample_seed + run``, default seeds 0..N-1) and, if set, ``temperature``; both are
+passed to the backend through :func:`~dolphinmind.agent.llm.sampling`. Rows carry their run number
+(``repeat``), the summary's CIs resample questions and then runs within each question, a
+``run sd`` column gives the spread of per-run accuracy, and paired tests compare per-question
+means over the runs. Backends that ignore seeds (scripted ones) give identical runs.
 """
 
 from __future__ import annotations
@@ -54,7 +61,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, TextIO, Tuple, Union, cast
 
 from ..agent.budget import estimate_tokens, metered_chat, reports_usage  # noqa: F401 - estimate_tokens re-exported
-from ..agent.llm import LLM, LLMError, Message
+from ..agent.llm import LLM, LLMError, Message, sampling
 from ..agent.multi import MultiAgent, MultiAgentResult
 from ..agent.react import AgentResult, ReActAgent
 from ..agent.tools import Document, Toolbox
@@ -66,8 +73,8 @@ from .dataset import DIFFICULTIES, QUESTION_TYPES, UNANSWERABLE, EvalItem, check
 from .errors import AGENT_SYSTEMS as _AGENTS
 from .errors import CORRECTNESS, error_breakdown, format_errors
 from .manifest import RunRecord, TokenUsage, manifest_path, write_manifest
-from .metrics import METRICS, QuestionScore, score_question, summarize
-from .significance import compare_systems, format_significance
+from .metrics import METRICS, QuestionScore, repeat_spread, score_question, summarize
+from .significance import compare_systems, format_significance, mean_defined
 
 SYSTEMS = ("truncation", "rag", "dolphinmind", "bm25", "hybrid", "react", "multi")
 # opt-in: the retrieval variants, and "multi", which costs several LLM calls per question
@@ -100,12 +107,17 @@ class EvalConfig:
     rerank_depth: int = 20  # candidates read from the base ranking when a reranker is set
     search_retriever: Optional[str] = None  # agents' search_doc: None = semantic with an embedder, else bm25
     workers: int = 1  # (question, system) pairs evaluated concurrently against the shared backend
+    repeats: int = 1  # runs per question, each with its own sampling seed
+    temperature: Optional[float] = None  # sampling temperature override; None keeps the backend's
+    sample_seed: Optional[int] = None  # seed of the first run (run r uses sample_seed + r); None: 0 when repeating
 
     def __post_init__(self) -> None:
         if self.overlap >= self.chunk_size:
             raise ValueError("overlap must be smaller than chunk_size")
-        if min(self.chunk_size, self.top_k, self.max_steps, self.rerank_depth, self.workers) < 1:
-            raise ValueError("chunk_size, top_k, max_steps, rerank_depth and workers must be >= 1")
+        if min(self.chunk_size, self.top_k, self.max_steps, self.rerank_depth, self.workers, self.repeats) < 1:
+            raise ValueError("chunk_size, top_k, max_steps, rerank_depth, workers and repeats must be >= 1")
+        if self.temperature is not None and self.temperature < 0:
+            raise ValueError("temperature must be >= 0")
         if self.context_words is not None and self.context_words < 1:
             raise ValueError("context_words must be >= 1")
         if self.search_retriever is not None and self.search_retriever not in SEARCH_RETRIEVERS:
@@ -114,6 +126,12 @@ class EvalConfig:
     @property
     def budget_words(self) -> int:
         return self.context_words or self.top_k * self.chunk_size
+
+    def run_seed(self, run: int) -> Optional[int]:
+        """The sampling seed of run ``run`` (0-based); ``None`` (backend default) for a single unseeded run."""
+        if self.sample_seed is None and self.repeats == 1:
+            return None
+        return (self.sample_seed or 0) + run
 
 
 # -- token metering ------------------------------------------------------------------
@@ -342,12 +360,13 @@ class EvalRow:
     score: QuestionScore
     doc_id: str = ""
     error: str = ""
+    repeat: int = 0  # which run of the question (0-based), see EvalConfig.repeats
 
     def to_dict(self) -> Dict[str, Any]:
         d = self.score.to_dict()
         for k in ("citations", "dropped_citations"):
             d[k] = " ".join(map(str, d[k]))
-        d["doc_id"], d["error"] = self.doc_id, self.error
+        d["doc_id"], d["error"], d["repeat"] = self.doc_id, self.error, self.repeat
         return {k: ("" if v is None else v) for k, v in d.items()}
 
 
@@ -361,6 +380,15 @@ class EvalRun:
 
     def scores(self, system: Optional[str] = None) -> List[QuestionScore]:
         return [r.score for r in self.rows if system is None or r.score.system == system]
+
+    def questions(self, system: Optional[str] = None) -> List[Tuple[str, str]]:
+        """``(doc_id, question id)`` of each row in :meth:`scores` order, grouping a question's runs."""
+        return [(r.doc_id, r.score.id) for r in self.rows if system is None or r.score.system == system]
+
+    @property
+    def repeats(self) -> int:
+        """Number of distinct runs in the rows (1 for an ordinary run)."""
+        return len({r.repeat for r in self.rows}) or 1
 
     @property
     def systems(self) -> List[str]:
@@ -377,8 +405,8 @@ def _needs_embedder(systems: Sequence[str], cfg: EvalConfig) -> set:
 
 
 def _run_concurrently(
-    tasks: Sequence[Tuple[EvalItem, str]],
-    evaluate: Callable[[EvalItem, str], Tuple[EvalRow, Optional[LLMError]]],
+    tasks: Sequence[Tuple[Any, ...]],
+    evaluate: Callable[..., Tuple[EvalRow, Optional[LLMError]]],
     check: Callable[[Optional[LLMError]], None],
     record: Callable[[EvalRow], None],
     workers: int,
@@ -404,8 +432,8 @@ def _run_concurrently(
             record(row)
 
     try:
-        for i, (item, system) in enumerate(tasks):
-            futures[pool.submit(contextvars.copy_context().run, evaluate, item, system)] = i
+        for i, task in enumerate(tasks):
+            futures[pool.submit(contextvars.copy_context().run, evaluate, *task)] = i
         pending = set(futures)
         while pending:
             finished, pending = wait(pending, return_when=FIRST_COMPLETED)
@@ -442,6 +470,8 @@ def run_eval(
 
     With ``cfg.workers > 1`` the (question, system) pairs run concurrently on a thread pool;
     ``progress`` is still called from the calling thread, in the same order as sequentially.
+    With ``cfg.repeats > 1`` every pair is evaluated once per run (all of run 0, then run 1, ...),
+    each run under its own sampling seed.
 
     Raises ``ValueError`` for unknown systems, missing documents or a missing
     embedder, and :class:`~dolphinmind.agent.llm.LLMError` once more than
@@ -470,16 +500,17 @@ def run_eval(
             store = None if index_store is None else \
                 index_store.setdefault((item.doc_id, cfg.chunk_size, cfg.overlap), {})
             indexes[item.doc_id] = DocIndex(docs[item.doc_id], cfg, embedder, resolved, store)
-    tasks = [(item, system) for item in items for system in systems]
+    tasks = [(item, system, r) for r in range(cfg.repeats) for item in items for system in systems]
     rows: List[EvalRow] = []
     errors, total = 0, len(tasks)
 
-    def evaluate(item: EvalItem, system: str) -> Tuple[EvalRow, Optional[LLMError]]:
+    def evaluate(item: EvalItem, system: str, run: int) -> Tuple[EvalRow, Optional[LLMError]]:
         counts = metered.tally()  # this question's tokens, whatever other workers are doing
         t0 = time.perf_counter()
         error, failure = "", None
         try:
-            pred = _RUNNERS[system](metered, indexes[item.doc_id], item.question)
+            with sampling(cfg.temperature, cfg.run_seed(run)):
+                pred = _RUNNERS[system](metered, indexes[item.doc_id], item.question)
         except LLMError as e:
             pred, error, failure = Prediction(ERROR_ANSWER), str(e) or type(e).__name__, e
         latency = time.perf_counter() - t0
@@ -492,7 +523,7 @@ def run_eval(
             pred.cited_chunks if pred.seen_chunks is None else pred.seen_chunks,
             dropped_citations=pred.dropped_citations, stopped=pred.stopped,
         )
-        return EvalRow(score, item.doc_id, error), failure
+        return EvalRow(score, item.doc_id, error, run), failure
 
     def record(row: EvalRow) -> None:
         rows.append(row)
@@ -507,8 +538,8 @@ def run_eval(
                 raise LLMError(f"aborting after {errors} backend errors; last: {failure}") from failure
 
     if cfg.workers == 1 or total <= 1:
-        for item, system in tasks:
-            row, failure = contextvars.copy_context().run(evaluate, item, system)
+        for task in tasks:
+            row, failure = contextvars.copy_context().run(evaluate, *task)
             check(failure)
             record(row)
     else:
@@ -524,7 +555,7 @@ def run_eval(
 CSV_FIELDS = ("system", "doc_id", "id", "type", "gold", "prediction", "exact", "fuzzy", "f1",
               "evidence_recall", "citation_precision", "citations", "tool_calls", "prompt_tokens",
               "completion_tokens", "total_tokens", "latency_s", "cost_usd", "error", "seen_recall",
-              "dropped_citations", "stopped", "difficulty")
+              "dropped_citations", "stopped", "difficulty", "repeat")
 
 
 def write_csv(run: EvalRun, path: str | Path) -> None:
@@ -541,33 +572,58 @@ _PCT = {"exact", "fuzzy", "f1", "evidence_recall", "citation_precision"}
 
 
 def paired_values(run: EvalRun, metric: str) -> Dict[str, Dict[Tuple[str, str], Optional[float]]]:
-    """system -> {(doc_id, question id): metric value}, systems in :data:`SYSTEMS` order."""
-    out: Dict[str, Dict[Tuple[str, str], Optional[float]]] = {s: {} for s in run.systems}
+    """system -> {(doc_id, question id): metric value}, systems in :data:`SYSTEMS` order.
+
+    With repeated runs the value is the question's mean over its runs (``None`` if undefined in all).
+    """
+    runs: Dict[str, Dict[Tuple[str, str], List[Optional[float]]]] = {s: {} for s in run.systems}
     for r in run.rows:
         v = getattr(r.score, metric)
-        out[r.score.system][(r.doc_id, r.score.id)] = None if v is None else float(v)
-    return out
+        runs[r.score.system].setdefault((r.doc_id, r.score.id), []).append(None if v is None else float(v))
+    return {s: {k: mean_defined(vs) for k, vs in per_q.items()} for s, per_q in runs.items()}
+
+
+def run_spread(run: EvalRun, system: str, metric: str = "fuzzy") -> Any:
+    """:class:`~dolphinmind.eval.metrics.Spread` of ``system``'s per-run mean ``metric``."""
+    by_run: Dict[int, List[Optional[float]]] = {}
+    for r in run.rows:
+        if r.score.system == system:
+            v = getattr(r.score, metric)
+            by_run.setdefault(r.repeat, []).append(None if v is None else float(v))
+    return repeat_spread(by_run)
 
 
 def format_comparison(run: EvalRun, *, n_boot: int = 2000, seed: Optional[int] = 0, sig_metric: str = "fuzzy",
                       baseline: Optional[str] = None) -> str:
     """Markdown: overall metrics per system, fuzzy accuracy per question type and per difficulty level (when the
     dataset records one; 95% bootstrap CIs), wrong answers by cause, then paired significance tests on
-    ``sig_metric`` between systems (all pairs, or each vs ``baseline``)."""
+    ``sig_metric`` between systems (all pairs, or each vs ``baseline``).
+
+    With repeated runs ``n`` counts questions, the CIs resample runs as well as questions, and a
+    ``run sd`` column shows the spread of the per-run accuracy (``sig_metric`` if it is a correctness
+    metric, else fuzzy)."""
     metrics = ["exact", "fuzzy", "evidence_recall", "tool_calls", "total_tokens", "latency_s"]
     if any(s.cost_usd is not None for s in run.scores()):
         metrics.append("cost_usd")
-    summaries = {s: summarize(run.scores(s), by_difficulty=True, n_boot=n_boot, seed=seed) for s in run.systems}
+    repeats = run.repeats
+    summaries = {s: summarize(run.scores(s), by_difficulty=True, n_boot=n_boot, seed=seed,
+                              clusters=run.questions(s) if repeats > 1 else None) for s in run.systems}
+    correct_by = sig_metric if sig_metric in CORRECTNESS else "fuzzy"
 
     def cell(est: Any, m: str) -> str:
         if m == "cost_usd":
             return est.fmt(5)
         return est.fmt(1 if m in _PCT else 2, pct=m in _PCT)
 
-    lines = ["| system | n | " + " | ".join(metrics) + " |", "|" + "---|" * (len(metrics) + 2)]
+    spread_col = [f"{correct_by} run sd (min-max)"] if repeats > 1 else []
+    lines = ["| system | n | " + " | ".join(metrics + spread_col) + " |",
+             "|" + "---|" * (len(metrics) + len(spread_col) + 2)]
     for system, summ in summaries.items():
         est = summ["all"]
-        lines.append(f"| {system} | {est['exact'].n} | " + " | ".join(cell(est[m], m) for m in metrics) + " |")
+        cells = [cell(est[m], m) for m in metrics]
+        if spread_col:
+            cells.append(run_spread(run, system, correct_by).fmt(1, pct=True))
+        lines.append(f"| {system} | {est['exact'].n} | " + " | ".join(cells) + " |")
 
     types = [t for t in QUESTION_TYPES if any(t in summ for summ in summaries.values())]
     if types:
@@ -586,7 +642,6 @@ def format_comparison(run: EvalRun, *, n_boot: int = 2000, seed: Optional[int] =
                 f"{cell(summ[d]['fuzzy'], 'fuzzy')} ({summ[d]['fuzzy'].n})" if d in summ else "n/a"
                 for d in levels) + " |")
 
-    correct_by = sig_metric if sig_metric in CORRECTNESS else "fuzzy"
     errors = error_breakdown([r.to_dict() for r in run.rows], metric=correct_by)
     any_wrong = any(b.wrong for b in errors.values())
     if any_wrong:
@@ -604,12 +659,20 @@ def format_comparison(run: EvalRun, *, n_boot: int = 2000, seed: Optional[int] =
         lines += ["", f"Paired significance on {what}{vs}, same questions:", "", format_significance(comps)]
 
     notes = ["Cells are mean [95% bootstrap CI]; evidence_recall is retrieval recall for single-pass systems."]
+    if repeats > 1:
+        notes.append(f"{repeats} runs per question: n counts questions, CIs resample questions and then runs, "
+                     f"run sd is the standard deviation of the per-run {correct_by} accuracy (min-max in brackets); "
+                     "wrong-answer counts include every run.")
     if any_wrong:
         notes.append("retrieval_miss: some evidence never reached the model; wrong_abstention / wrong_answer: all of "
                      "it did. Examples: run_error_analysis.py CSV --examples 3.")
     if len(run.systems) > 1:
-        test = "exact McNemar test on the questions only one system got right" \
-            if sig_metric in ("exact", "fuzzy") else "paired bootstrap of the per-question difference"
+        if repeats > 1:
+            test = "paired bootstrap of the per-question difference of means over the runs"
+        elif sig_metric in ("exact", "fuzzy"):
+            test = "exact McNemar test on the questions only one system got right"
+        else:
+            test = "paired bootstrap of the per-question difference"
         notes.append(f"Significance: {test}; p (Holm) corrects for the number of comparisons.")
     if run.search_retriever:
         notes.append(f"Agents' search_doc ranked with {run.search_retriever}.")
@@ -663,6 +726,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-errors", type=int, default=5, help="abort after this many backend errors (default: 5)")
     p.add_argument("--workers", type=int, default=1,
                    help="questions evaluated concurrently against the backend (default: 1; openai backend only)")
+    p.add_argument("--repeats", type=int, default=1,
+                   help="answer every question this many times, each run with its own sampling seed, so CIs "
+                        "cover model variance too (default: 1)")
+    p.add_argument("--temperature", type=float,
+                   help="sampling temperature for every call (default: the backend's own, 0.2)")
+    p.add_argument("--sample-seed", type=int,
+                   help="sampling seed of the first run; run r uses SEED + r (default: unseeded for one run, "
+                        "0 with --repeats). Not the bootstrap --seed")
     p.add_argument("--baseline", help="compare every other system against this one in the significance table "
                                       "(default: all pairs)")
     p.add_argument("--sig-metric", choices=METRICS, default="fuzzy",
@@ -751,7 +822,8 @@ def main(argv: Optional[List[str]] = None, *, llm: Optional[LLM] = None, embedde
     try:
         cfg = EvalConfig(args.chunk_size, args.overlap, args.top_k, args.context_words, args.max_steps,
                          _parse_prices(args.prices) if args.prices else None, args.max_errors, args.rerank_depth,
-                         args.search_retriever, workers=args.workers)
+                         args.search_retriever, workers=args.workers, repeats=args.repeats,
+                         temperature=args.temperature, sample_seed=args.sample_seed)
         if args.workers > 1 and args.backend == "hf" and llm is None:
             raise ValueError("--workers > 1 needs an HTTP backend (--backend openai); a local model runs one at a time")
         items, docs = load_datasets(args.datasets, args.doc)
@@ -788,7 +860,8 @@ def main(argv: Optional[List[str]] = None, *, llm: Optional[LLM] = None, embedde
     def progress(i: int, n: int, row: EvalRow) -> None:
         s = row.score
         mark = "ERR" if row.error else ("ok " if s.fuzzy else "-- ")
-        print(f"[{i}/{n}] {mark} {s.system:<11} {s.id}: {s.prediction[:60]!r}", file=stderr)
+        which = f" (run {row.repeat + 1})" if cfg.repeats > 1 else ""
+        print(f"[{i}/{n}] {mark} {s.system:<11} {s.id}{which}: {s.prediction[:60]!r}", file=stderr)
 
     meter = MeteredLLM(llm)  # whole-run totals for the manifest (run_eval meters per question)
     try:

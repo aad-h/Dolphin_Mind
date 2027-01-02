@@ -214,7 +214,7 @@ def format_significance(comps: Sequence[PairedComparison], *, alpha: float = 0.0
     metric = comps[0].metric
     pct = metric in _PCT
     k, digits = (100.0, 1) if pct else (1.0, 2)
-    binary = metric in BINARY_METRICS
+    binary = metric in BINARY_METRICS and any(c.p_mcnemar is not None for c in comps)  # not for run averages
     head = ["a", "b", "n", "mean a", "mean b", "a - b [95% CI]", "p (bootstrap)"]
     if binary:
         head += ["only a / only b", "p (McNemar)"]
@@ -228,7 +228,8 @@ def format_significance(comps: Sequence[PairedComparison], *, alpha: float = 0.0
         cells = [c.a, c.b, str(c.n), f"{c.mean_a * k:.{digits}f}" if c.n else "n/a",
                  f"{c.mean_b * k:.{digits}f}" if c.n else "n/a", diff, _p(c.p_bootstrap)]
         if binary:
-            cells += [f"{c.a_only} / {c.b_only}", _p(c.p_mcnemar)]
+            split = "n/a" if c.a_only is None else f"{c.a_only} / {c.b_only}"
+            cells += [split, _p(c.p_mcnemar)]
         cells += [_p(c.p_adjusted), "yes" if c.significant(alpha) else "no"]
         lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines)

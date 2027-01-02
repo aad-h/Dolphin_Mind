@@ -547,6 +547,15 @@ a local `hf` model runs one at a time). Rows, their order, per-question token co
 time per question and includes waiting for a busy server. `run_ablation.py` takes the same flag
 (questions within a cell run concurrently, cells one after another) and stays resumable.
 
+`--repeats 5 --temperature 0.7` answers every question five times, each run with its own
+sampling seed (`--sample-seed S` for the first, run r uses S + r; default 0) sent to the backend
+as the OpenAI `seed` parameter. One run's CI only covers which questions were asked; with
+repeats the summary's CIs resample questions and then runs within each question, `n` counts
+questions, a `fuzzy run sd (min-max)` column shows how much per-run accuracy moves, and the
+paired tests compare per-question means over the runs (paired bootstrap; McNemar needs 0/1
+values). The CSV gets a `repeat` column. Servers that ignore `seed` still give independent
+samples, just not reproducible ones; scripted test models give identical runs.
+
 The summary ends with **paired significance tests** between the systems, since they answer
 the same questions: overlapping CIs can hide a reliable per-question difference. For
 accuracy (`exact`/`fuzzy`) the primary test is the exact McNemar test on the questions only

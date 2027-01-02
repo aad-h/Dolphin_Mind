@@ -60,7 +60,7 @@ _VARIES: Dict[str, frozenset] = {
 PARAM_FIELDS = ("system",) + AXES
 ABLATION_CSV_FIELDS = PARAM_FIELDS + tuple(f for f in CSV_FIELDS if f != "system")
 # columns added after the first release; result files lacking any of them can still be read and resumed
-_ADDED_FIELDS = frozenset({"seen_recall", "dropped_citations", "stopped", "difficulty"})
+_ADDED_FIELDS = frozenset({"seen_recall", "dropped_citations", "stopped", "difficulty", "repeat"})
 
 
 @dataclass(frozen=True)
