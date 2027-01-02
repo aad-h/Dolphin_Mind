@@ -14,7 +14,10 @@ Two systems answering the same questions give *paired* observations, so the righ
   comparisons; :func:`format_significance` renders a markdown table.
 
 Questions missing from either system, or where the metric is undefined (``None``) for
-either, are dropped from that pair, so ``n`` can differ between comparisons.
+either, are dropped from that pair, so ``n`` can differ between comparisons. When a question
+was answered several times (repeated runs), :func:`values_by_system` averages its runs, and
+McNemar is skipped for a pair whose values are then no longer all 0/1 (the paired bootstrap
+of the per-question mean still applies).
 
 Saved results can be re-tested without rerunning anything::
 
@@ -162,7 +165,7 @@ def compare_pair(
     comp = PairedComparison(a_name, b_name, metric, len(keys),
                             float(np.mean(xa)) if keys else nan, float(np.mean(xb)) if keys else nan,
                             boot.diff, boot.lo, boot.hi, boot.p)
-    if metric in BINARY_METRICS:
+    if metric in BINARY_METRICS and all(x in (0.0, 1.0) for x in xa + xb):
         comp.a_only = sum(1 for x, y in zip(xa, xb) if x and not y)
         comp.b_only = sum(1 for x, y in zip(xa, xb) if y and not x)
         comp.p_mcnemar = mcnemar_exact(comp.a_only, comp.b_only) if keys else nan
@@ -236,19 +239,26 @@ def values_by_system(rows: Sequence[Mapping[str, object]], metric: str, *, syste
     """Group flat result rows (dicts, e.g. CSV rows) into system -> {question key: value}.
 
     Booleans and the CSV spellings ``"True"``/``"False"`` become 1.0/0.0; empty strings and
-    ``None`` become ``None`` (undefined, dropped from comparisons).
+    ``None`` become ``None`` (undefined, dropped from comparisons). Several rows with the same
+    system and key (repeated runs of a question) become the mean of their defined values.
     """
-    out: Dict[str, Dict[Tuple, Optional[float]]] = {}
+    runs: Dict[str, Dict[Tuple, List[Optional[float]]]] = {}
     for r in rows:
         v = r.get(metric)
         if v is None or v == "":
             val: Optional[float] = None
-        elif v in ("True", "False"):
-            val = float(v == "True")
+        elif v in ("True", "False") or isinstance(v, bool):
+            val = float(v in ("True", True))
         else:
             val = float(v)  # type: ignore[arg-type]
-        out.setdefault(str(r[system_key]), {})[tuple(r[f] for f in key_fields)] = val
-    return out
+        runs.setdefault(str(r[system_key]), {}).setdefault(tuple(r[f] for f in key_fields), []).append(val)
+    return {system: {k: mean_defined(vs) for k, vs in per_q.items()} for system, per_q in runs.items()}
+
+
+def mean_defined(values: Sequence[Optional[float]]) -> Optional[float]:
+    """Mean of the values that are not ``None``/NaN; ``None`` when there are none."""
+    vals = [float(v) for v in values if v is not None and not math.isnan(float(v))]
+    return sum(vals) / len(vals) if vals else None
 
 
 # -- command line --------------------------------------------------------------------

@@ -32,6 +32,12 @@ Cost
     question; :func:`summarize` reports the mean of every metric with a
     percentile-bootstrap 95% CI, overall, per question type and (optionally) per
     difficulty level recorded in the item's metadata.
+
+Repeated runs
+    When every question was answered several times (``--repeats``), :func:`cluster_bootstrap_ci`
+    resamples questions and then runs within each question, so the CI covers run-to-run model
+    variance as well as question sampling; :func:`repeat_spread` summarises how much the
+    per-run means themselves differ.
 """
 
 from __future__ import annotations
@@ -40,7 +46,7 @@ import math
 import re
 from collections import Counter
 from dataclasses import asdict, dataclass, field
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Hashable, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -325,6 +331,100 @@ def bootstrap_ci(
     return Estimate(point, float(lo), float(hi), n)
 
 
+def cluster_bootstrap_ci(
+    clusters: Sequence[Sequence[Optional[float]]],
+    *,
+    n_boot: int = 2000,
+    confidence: float = 0.95,
+    seed: Optional[int] = 0,
+) -> Estimate:
+    """Two-stage percentile bootstrap CI of the mean over clustered values (e.g. runs of one question).
+
+    Each resample draws clusters with replacement, then values with replacement within each drawn
+    cluster, so the interval reflects both which questions were asked and how much repeated runs of
+    the same question disagree. The point estimate is the mean of the per-cluster means (every
+    question weighs the same, however many runs it has) and ``n`` counts clusters. ``None``/NaN
+    values are dropped, and clusters left empty with them.
+    """
+    if not 0 < confidence < 1:
+        raise ValueError("confidence must be in (0, 1)")
+    groups = [np.asarray(g, dtype=float) for g in
+              ([float(v) for v in c if v is not None and not _isnan(v)] for c in clusters) if g]
+    n = len(groups)
+    if n == 0:
+        return Estimate(float("nan"), float("nan"), float("nan"), 0)
+    point = float(np.mean([g.mean() for g in groups]))
+    flat = np.concatenate(groups)
+    if np.all(flat == flat[0]):
+        return Estimate(point, point, point, n)
+    rng = np.random.default_rng(seed)
+    pick = rng.integers(0, n, size=(n_boot, n))
+    sizes = {len(g) for g in groups}
+    if len(sizes) == 1:  # the usual case, every question run equally often: fully vectorised
+        k = sizes.pop()
+        arr = np.stack(groups)  # (n, k)
+        inner = rng.integers(0, k, size=(n_boot, n, k))
+        samples = arr[pick[..., None], inner].mean(axis=(1, 2))
+    else:
+        samples = np.empty(n_boot)
+        for b in range(n_boot):
+            samples[b] = np.mean([g[rng.integers(0, len(g), size=len(g))].mean() for g in (groups[i] for i in pick[b])])
+    alpha = (1 - confidence) / 2
+    lo, hi = np.quantile(samples, [alpha, 1 - alpha])
+    return Estimate(point, float(lo), float(hi), n)
+
+
+def clustered(values: Sequence[Optional[float]], keys: Sequence[Hashable]) -> List[List[Optional[float]]]:
+    """Group ``values`` by the parallel ``keys`` (first-seen key order), for :func:`cluster_bootstrap_ci`."""
+    if len(values) != len(keys):
+        raise ValueError("values and keys must have the same length")
+    out: Dict[Hashable, List[Optional[float]]] = {}
+    for v, k in zip(values, keys):
+        out.setdefault(k, []).append(v)
+    return list(out.values())
+
+
+@dataclass
+class Spread:
+    """How much the mean of a metric varies between repeated runs over the same questions."""
+
+    means: List[float]  # one per run, in run order
+
+    @property
+    def runs(self) -> int:
+        return len(self.means)
+
+    @property
+    def sd(self) -> float:
+        """Sample standard deviation of the per-run means (NaN with fewer than two runs)."""
+        return float(np.std(self.means, ddof=1)) if len(self.means) > 1 else float("nan")
+
+    @property
+    def lo(self) -> float:
+        return min(self.means) if self.means else float("nan")
+
+    @property
+    def hi(self) -> float:
+        return max(self.means) if self.means else float("nan")
+
+    def fmt(self, digits: int = 3, pct: bool = False) -> str:
+        """``sd (min-max)``, or ``n/a`` with fewer than two runs."""
+        if len(self.means) < 2:
+            return "n/a"
+        k = 100.0 if pct else 1.0
+        return f"{self.sd * k:.{digits}f} ({self.lo * k:.{digits}f}-{self.hi * k:.{digits}f})"
+
+
+def repeat_spread(by_run: Mapping[Any, Sequence[Optional[float]]]) -> Spread:
+    """Per-run means of a metric (``None``/NaN dropped; runs with no defined value skipped), in key order."""
+    means = []
+    for run in sorted(by_run):
+        vals = [float(v) for v in by_run[run] if v is not None and not _isnan(v)]
+        if vals:
+            means.append(float(np.mean(vals)))
+    return Spread(means)
+
+
 def _isnan(v: Any) -> bool:
     try:
         return math.isnan(float(v))
@@ -344,30 +444,43 @@ def summarize(
     n_boot: int = 2000,
     confidence: float = 0.95,
     seed: Optional[int] = 0,
+    clusters: Optional[Sequence[Hashable]] = None,
 ) -> Dict[str, Dict[str, Estimate]]:
     """Mean + bootstrap CI for every metric in :data:`METRICS`.
 
     Returns ``{"all": {metric: Estimate}, "<type>": {...}, ...}``; per-type groups
     appear in :data:`~dolphinmind.eval.dataset.QUESTION_TYPES` order when present.
     ``by_difficulty`` adds ``"easy"`` / ``"medium"`` / ``"hard"`` groups (those present) after them.
+
+    ``clusters`` (parallel to ``scores``, e.g. ``(doc_id, id)`` per score) marks scores that are
+    repeated runs of one question: each group then uses :func:`cluster_bootstrap_ci` and ``n``
+    counts questions, not runs.
     """
     from .dataset import QUESTION_TYPES
 
-    groups: Dict[str, List[QuestionScore]] = {"all": list(scores)}
+    if clusters is not None and len(clusters) != len(scores):
+        raise ValueError("clusters must have one key per score")
+    keyed = list(zip(scores, clusters if clusters is not None else range(len(scores))))
+    groups: Dict[str, List[Tuple[QuestionScore, Hashable]]] = {"all": keyed}
     if by_type:
         for t in QUESTION_TYPES:
-            sub = [s for s in scores if s.type == t]
+            sub = [p for p in keyed if p[0].type == t]
             if sub:
                 groups[t] = sub
     if by_difficulty:
         for d in DIFFICULTIES:
-            sub = [s for s in scores if s.difficulty == d]
+            sub = [p for p in keyed if p[0].difficulty == d]
             if sub:
                 groups[d] = sub
     out: Dict[str, Dict[str, Estimate]] = {}
     for name, group in groups.items():
-        out[name] = {m: bootstrap_ci([_value(s, m) for s in group], n_boot=n_boot,
-                                     confidence=confidence, seed=seed) for m in METRICS}
+        if clusters is None:
+            out[name] = {m: bootstrap_ci([_value(s, m) for s, _ in group], n_boot=n_boot,
+                                         confidence=confidence, seed=seed) for m in METRICS}
+        else:
+            keys = [k for _, k in group]
+            out[name] = {m: cluster_bootstrap_ci(clustered([_value(s, m) for s, _ in group], keys), n_boot=n_boot,
+                                                 confidence=confidence, seed=seed) for m in METRICS}
     return out
 
 

@@ -2,17 +2,55 @@
 
 from __future__ import annotations
 
+import contextvars
 import os
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Protocol, Tuple
 
 Message = Dict[str, str]  # {"role": "system"|"user"|"assistant", "content": str}
 
 
 class LLM(Protocol):
     def chat(self, messages: List[Message]) -> str: ...
+
+
+@dataclass(frozen=True)
+class Sampling:
+    """Per-call overrides of a backend's sampling settings; ``None`` keeps the backend's own."""
+
+    temperature: Optional[float] = None
+    seed: Optional[int] = None
+
+
+_NO_OVERRIDES = Sampling()
+_SAMPLING: contextvars.ContextVar[Optional[Sampling]] = contextvars.ContextVar("dolphin_sampling", default=None)
+
+
+def current_sampling() -> Sampling:
+    """The sampling overrides in effect for calls made in the current context."""
+    return _SAMPLING.get() or _NO_OVERRIDES
+
+
+@contextmanager
+def sampling(temperature: Optional[float] = None, seed: Optional[int] = None) -> Iterator[Sampling]:
+    """Override temperature and/or seed for every backend call made inside the block.
+
+    The overrides live in a context variable, so they reach the backend through any wrapper
+    (metering, tracing, agents) and into threads that copy the context (``asyncio.to_thread``,
+    the eval thread pool), while concurrent work in other contexts keeps its own settings.
+    Backends that support them (:class:`OpenAICompatLLM`, :class:`HFChatLLM`) apply them;
+    others, such as :class:`ScriptedLLM`, ignore them.
+    """
+    if temperature is not None and temperature < 0:
+        raise ValueError("temperature must be >= 0")
+    token = _SAMPLING.set(Sampling(temperature, seed))
+    try:
+        yield current_sampling()
+    finally:
+        _SAMPLING.reset(token)
 
 
 class HFChatLLM:
@@ -25,8 +63,14 @@ class HFChatLLM:
     def chat(self, messages: List[Message]) -> str:
         from ..models import generate
 
+        over = current_sampling()
+        if over.seed is not None:
+            import torch
+
+            torch.manual_seed(over.seed)
+        temperature = self.temperature if over.temperature is None else over.temperature
         prompt = self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-        answer, _ = generate(self.model, self.tokenizer, prompt, self.max_new_tokens, self.temperature)
+        answer, _ = generate(self.model, self.tokenizer, prompt, self.max_new_tokens, temperature)
         return answer
 
 
@@ -76,7 +120,9 @@ class OpenAICompatLLM:
     A missing key is allowed for local servers that need no auth.
 
     Transient failures (network errors, timeouts, HTTP 429 and 5xx) are retried with
-    exponential backoff, honouring ``Retry-After``. Token usage accumulates in ``usage``
+    exponential backoff, honouring ``Retry-After``. A :func:`sampling` block overrides the
+    temperature and adds a ``seed`` to the request (honoured by OpenAI, vLLM, llama.cpp and
+    others; servers that ignore it just sample freely). Token usage accumulates in ``usage``
     and the usage of the most recent call is kept in ``last_usage``; ``chat_with_usage``
     also returns each call's own usage, which stays exact when threads share the client.
     """
@@ -143,12 +189,15 @@ class OpenAICompatLLM:
         """
         import httpx
 
-        payload = {
+        over = current_sampling()
+        payload: Dict[str, Any] = {
             "model": self.model,
             "messages": messages,
-            "temperature": self.temperature,
+            "temperature": self.temperature if over.temperature is None else over.temperature,
             "max_tokens": self.max_tokens,
         }
+        if over.seed is not None:
+            payload["seed"] = over.seed
         last_err = "unknown error"
         for attempt in range(self.max_retries + 1):
             retry_after = None
