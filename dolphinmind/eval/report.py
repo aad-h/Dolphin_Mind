@@ -19,6 +19,10 @@ section is a placeholder, which gives the skeleton of the report before any run.
 The setup table also shows what each CSV cost: LLM calls, tokens and USD (when the run had
 ``--prices``), from the usage recorded in the manifest. Token counts that were estimated (~4 chars per
 token, because the backend reported no usage) are marked, and the limitations say so.
+
+CSVs from ``run_agent_eval.py --repeats N`` (a ``repeat`` column with several runs) are summarised
+per question: ``n`` counts questions, CIs resample questions and then runs, a ``run sd`` column shows
+the spread of per-run accuracy, and paired tests compare per-question means over the runs.
 """
 
 from __future__ import annotations
@@ -40,7 +44,7 @@ from .dataset import DIFFICULTIES, QUESTION_TYPES
 from .errors import _REQUIRED as _ERROR_COLUMNS
 from .errors import CORRECTNESS, classify, error_breakdown, format_errors
 from .manifest import Manifest, TokenUsage, read_manifest
-from .metrics import Estimate, bootstrap_ci
+from .metrics import Estimate, bootstrap_ci, cluster_bootstrap_ci, clustered, repeat_spread
 from .significance import compare_systems, format_significance, values_by_system
 
 PENDING = "needs real-model run"
@@ -81,6 +85,11 @@ class Results:
     @property
     def n_questions(self) -> int:
         return len({(r["doc_id"], r["id"]) for r in self.rows})
+
+    @property
+    def repeats(self) -> int:
+        """Runs per question (1 unless the CSV came from ``--repeats``)."""
+        return n_repeats(self.rows)
 
     @property
     def real(self) -> bool:
@@ -176,6 +185,27 @@ def _value(v: Any) -> Optional[float]:
     return float(v)
 
 
+def n_repeats(rows: Sequence[Row]) -> int:
+    """Distinct values of the ``repeat`` column (missing or empty counts as run 0)."""
+    return len({str(r.get("repeat") or "0") for r in rows}) or 1
+
+
+def _ci(rows: Sequence[Row], metric: str, *, repeated: bool, n_boot: int, seed: Optional[int]) -> Estimate:
+    """Mean [CI] of ``metric`` over ``rows``; clustered by question when the rows hold repeated runs."""
+    values = [_value(r.get(metric)) for r in rows]
+    if repeated:
+        keys = [(r["doc_id"], r["id"]) for r in rows]
+        return cluster_bootstrap_ci(clustered(values, keys), n_boot=n_boot, seed=seed)
+    return bootstrap_ci(values, n_boot=n_boot, seed=seed)
+
+
+def _spread(rows: Sequence[Row], metric: str) -> str:
+    by_run: Dict[str, List[Optional[float]]] = {}
+    for r in rows:
+        by_run.setdefault(str(r.get("repeat") or "0"), []).append(_value(r.get(metric)))
+    return repeat_spread({int(k) if k.isdigit() else k: v for k, v in by_run.items()}).fmt(1, pct=metric in _PCT)
+
+
 def _fmt(est: Estimate, metric: str) -> str:
     if metric == "cost_usd":
         return est.fmt(5)
@@ -189,13 +219,23 @@ def _by(rows: Sequence[Row], key: str) -> Dict[str, List[Row]]:
     return out
 
 
-def summary_table(rows: Sequence[Row], key: str = "system", *, n_boot: int = 2000, seed: Optional[int] = 0) -> str:
-    """One row per group: n and mean [95% CI] of :data:`SUMMARY_METRICS` (plus cost when recorded)."""
+def summary_table(rows: Sequence[Row], key: str = "system", *, n_boot: int = 2000, seed: Optional[int] = 0,
+                  metric: str = "fuzzy") -> str:
+    """One row per group: n and mean [95% CI] of :data:`SUMMARY_METRICS` (plus cost when recorded).
+
+    With repeated runs ``n`` counts questions, CIs are clustered by question and a last column gives
+    the run-to-run spread (sd and range of the per-run mean) of ``metric``.
+    """
     metrics = list(SUMMARY_METRICS) + (["cost_usd"] if any(r.get("cost_usd") for r in rows) else [])
-    lines = [f"| {key} | n | " + " | ".join(metrics) + " |", "|" + "---|" * (len(metrics) + 2)]
+    repeated = n_repeats(rows) > 1
+    extra = [f"{metric} run sd (min-max)"] if repeated else []
+    lines = [f"| {key} | n | " + " | ".join(metrics + extra) + " |", "|" + "---|" * (len(metrics) + len(extra) + 2)]
     for group, rs in _by(rows, key).items():
-        cells = [_fmt(bootstrap_ci([_value(r.get(m)) for r in rs], n_boot=n_boot, seed=seed), m) for m in metrics]
-        lines.append(f"| {group} | {len(rs)} | " + " | ".join(cells) + " |")
+        cells = [_fmt(_ci(rs, m, repeated=repeated, n_boot=n_boot, seed=seed), m) for m in metrics]
+        n = len({(r["doc_id"], r["id"]) for r in rs}) if repeated else len(rs)
+        if repeated:
+            cells.append(_spread(rs, metric))
+        lines.append(f"| {group} | {n} | " + " | ".join(cells) + " |")
     return "\n".join(lines)
 
 
@@ -210,12 +250,13 @@ def breakdown_table(rows: Sequence[Row], column: str, levels: Sequence[str], key
         return ""
     rank = {v: i for i, v in enumerate(levels)}
     cols = sorted(present, key=lambda v: (rank.get(v, len(rank)), v))
+    repeated = n_repeats(rows) > 1
     lines = [f"| {key} | " + " | ".join(cols) + " |", "|" + "---|" * (len(cols) + 1)]
     for group, rs in _by(rows, key).items():
         sub = _by(rs, column)
         cells = []
         for c in cols:
-            est = bootstrap_ci([_value(r[metric]) for r in sub.get(c, [])], n_boot=n_boot, seed=seed)
+            est = _ci(sub.get(c, []), metric, repeated=repeated, n_boot=n_boot, seed=seed)
             cells.append(f"{_fmt(est, metric)} ({est.n})" if est.n else "n/a")
         lines.append(f"| {group} | " + " | ".join(cells) + " |")
     return "\n".join(lines)
@@ -252,8 +293,11 @@ def results_section(res: Results, report_dir: Path, *, metric: str = "fuzzy", fi
     out = [f"### {what}: `{_rel(res.path, report_dir)}`", ""]
     if not res.real:
         out += [_pending_note(res), ""]
-    out += [f"{len(res.groups)} {'cells' if res.ablation else 'systems'}, {res.n_questions} questions. "
-            "Cells are mean [95% bootstrap CI].", "", summary_table(res.rows, res.key, n_boot=n_boot, seed=seed)]
+    runs = (f", {res.repeats} runs per question (CIs resample questions and then runs; n counts questions)"
+            if res.repeats > 1 else "")
+    out += [f"{len(res.groups)} {'cells' if res.ablation else 'systems'}, {res.n_questions} questions{runs}. "
+            "Cells are mean [95% bootstrap CI].", "",
+            summary_table(res.rows, res.key, n_boot=n_boot, seed=seed, metric=metric)]
 
     for column, levels, title in (("type", QUESTION_TYPES, "question type"),
                                   ("difficulty", DIFFICULTIES, "difficulty")):
@@ -273,7 +317,8 @@ def results_section(res: Results, report_dir: Path, *, metric: str = "fuzzy", fi
         vs = baseline if baseline in values else (best_cell(values, metric) if res.ablation else None)
         comps = compare_systems(values, metric, baseline=vs, n_boot=n_boot, seed=seed)
         against = f" against {'the best cell, ' if res.ablation and not baseline else ''}{vs}" if vs else ""
-        out += ["", f"**Paired significance on {metric}{against}** (exact McNemar test, Holm-corrected):", "",
+        test = "paired bootstrap of per-question means over runs" if res.repeats > 1 else "exact McNemar test"
+        out += ["", f"**Paired significance on {metric}{against}** ({test}, Holm-corrected):", "",
                 format_significance(comps)]
 
     if fig_dir is not None:
@@ -326,14 +371,17 @@ def limitations(results: Sequence[Results], metric: str = "fuzzy") -> List[str]:
         "and reading but is easier and more uniform than questions people ask about real documents.",
         f"Correctness is automatic ({metric} match against one gold answer); no answer was judged by a person, so "
         "correct paraphrases can count as wrong and lucky partial matches as right.",
-        "Each number is one run with one seed and one dataset; CIs cover question sampling, not run-to-run "
-        "variation of the model or the generator.",
+        ("Every question was answered several times (--repeats), so CIs cover question sampling and run-to-run "
+         "variation of the model, but each comes from one dataset: not variation of the generator."
+         if results and all(r.repeats > 1 for r in results) else
+         "Each number is one run with one seed and one dataset; CIs cover question sampling, not run-to-run "
+         "variation of the model or the generator (run_agent_eval.py --repeats N adds the former)."),
         "Error causes come from fixed rules over recorded facts (see dolphinmind/eval/errors.py), not from "
         "reading the answers.",
     ]
     for res in results:
         name = res.path.name
-        sizes = [len(rs) for rs in _by(res.rows, res.key).values()]
+        sizes = [len({(r["doc_id"], r["id"]) for r in rs}) for rs in _by(res.rows, res.key).values()]
         if sizes and min(sizes) < SMALL_N:
             out.append(f"{name}: as few as {min(sizes)} questions per {'cell' if res.ablation else 'system'}, so "
                        "CIs are wide and small differences are not meaningful.")

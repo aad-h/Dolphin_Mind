@@ -651,7 +651,9 @@ spend per CSV, with estimated token counts marked and listed under limitations),
 then per eval or ablation CSV the overall table with 95% bootstrap CIs, accuracy by question type
 and difficulty, wrong answers by cause, paired significance (all pairs, `--baseline`, or each
 ablation cell against the best one) and the two charts, followed by limitations and a
-*Still to run* checklist.
+*Still to run* checklist. A CSV from `--repeats N` is summarised per question: `n` counts
+questions, CIs resample questions and runs, a `run sd` column shows the run-to-run spread and the
+paired tests use per-question means over the runs (`run_significance.py` averages runs the same way).
 
 ```bash
 python run_report.py results/agent_eval.csv results/ablation.csv   # -> REPORT.md + report_figures/

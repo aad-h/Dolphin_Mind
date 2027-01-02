@@ -102,7 +102,7 @@ cannot tell, where results are noisy or slow to get, and gaps between the eval a
 
 - [x] 26. Token and cost provenance: record whether token counts were estimated, plus total prompt/completion tokens and cost, in the run manifest; `run_report.py` flags estimated tokens and shows the spend per CSV
 - [x] 27. Concurrent evaluation: `--workers N` in `run_agent_eval.py` / `run_ablation.py` (thread pool over questions, shared metered backend, row order and resumability unchanged, backend error limit still enforced)
-- [ ] 28. Repeated runs: `--repeats N` (with per-repeat seeds / temperature) and a report column for run-to-run spread, so CIs cover model variance as well as question sampling
+- [x] 28. Repeated runs: `--repeats N` (with per-repeat seeds / temperature) and a report column for run-to-run spread, so CIs cover model variance as well as question sampling
 - [ ] 29. LLM-as-judge grading (opt-in): a judge backend scores each answer against the gold answer and evidence; `judge` column next to `fuzzy`, agreement with fuzzy match reported; scripted judge in tests
 - [ ] 30. Regression diff between two runs: `run_compare.py OLD.csv NEW.csv` listing per-question flips, paired significance of the change and a non-zero exit when accuracy drops significantly (for CI use)
 - [ ] 31. Import existing QA sets from local files (SQuAD-style JSON, simple CSV) into the eval JSONL schema with evidence spans, so the harness runs on real questions; no downloads in tests
